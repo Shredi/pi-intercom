@@ -339,3 +339,21 @@ test("hc transport names the config key when the relay program is not found", as
   const other = hcRunner(() => ({ code: 1, stdout: "", stderr: "boom" }));
   await assert.rejects(sendCrossMachine("reviewer@Workstation", "hi", origin, { run: other, transport: "hc" }), (error: Error) => !/crossMachine\.machines/.test(error.message));
 });
+
+test("hc transport hint matches a program path with a drive letter", async () => {
+  for (const message of ["cannot start C:/Program Files/node.exe: program not found", "cannot run node: No such file or directory"]) {
+    const run = hcRunner(() => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { message } }) }));
+    await assert.rejects(
+      sendCrossMachine("reviewer@Workstation", "hi", origin, { run, transport: "hc" }),
+      /\(set crossMachine\.machines\.Workstation\.remoteArgv in .*config\.json\)/,
+    );
+  }
+});
+
+test("machine argv lookup ignores inherited properties", async () => {
+  const calls: unknown[] = [];
+  const run = hcRunner(() => ({ code: 0, stdout: hcReply('{"ok":true,"version":1}\n') }), calls as never);
+  await sendCrossMachine("reviewer@Workstation", "hi", origin, { run, transport: "hc", remoteArgv: ["single"], machineArgv: Object.create({ Workstation: { remoteArgv: ["inherited"] } }) });
+  const call = (calls as { args: string[] }[])[1]!;
+  assert.deepEqual(call.args.slice(call.args.indexOf("--") + 1, -3), ["single"]);
+});

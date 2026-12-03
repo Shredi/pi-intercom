@@ -246,6 +246,8 @@ test("loadConfig rejects bad per-machine entries and names the key", async () =>
     [{ machines: { alpha: { remoteArgv: ["-x"] } } }, /"crossMachine.machines.alpha.remoteArgv" first word must not start with -/],
     [{ machines: { alpha: { remoteArgv: [] } } }, /"crossMachine.machines.alpha.remoteArgv" must be an array of 1 to 8 words/],
     [{ machines: { "": { remoteArgv: ["x"] } } }, /"crossMachine.machines" name "" must be non-empty/],
+    [JSON.parse('{"machines":{"__proto__":{"remoteArgv":["x"]}}}'), /"crossMachine.machines" name "__proto__" is reserved/],
+    [{ machines: { constructor: { remoteArgv: ["x"] } } }, /name "constructor" is reserved/],
     [{ machines: { "a@b": { remoteArgv: ["x"] } } }, /"crossMachine.machines" name "a@b" must be non-empty and must not contain "@"/],
   ];
   for (const [crossMachine, pattern] of cases) {
@@ -277,6 +279,27 @@ test("the cross-machine reloader picks up an mtime change and keeps the old conf
       const fixed = reloader.refresh();
       assert.equal(fixed.error, undefined);
       assert.deepEqual(fixed.crossMachine.machines, { alpha: { remoteArgv: ["three"] } });
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the cross-machine reloader reloads when the file changed after the mtime taken before the first load", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    const file = join(root, "intercom", "config.json");
+    writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["one"] } } } }));
+    utimesSync(file, 1_000_000, 1_000_000);
+    await withAgentDir(root, () => {
+      const before = configMtime(file);
+      const loaded = loadConfig().crossMachine;
+      // An edit lands between the first mtime and the first load.
+      writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["two"] } } } }));
+      utimesSync(file, 1_000_100, 1_000_100);
+      const reloader = createCrossMachineConfigReloader(loaded, before);
+      assert.deepEqual(reloader.refresh().crossMachine.machines, { alpha: { remoteArgv: ["two"] } });
     });
   } finally {
     rmSync(root, { recursive: true, force: true });

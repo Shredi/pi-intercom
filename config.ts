@@ -251,6 +251,9 @@ export function loadConfig(): IntercomConfig {
         }
         const machines: Record<string, { remoteArgv: string[] }> = {};
         for (const [name, entry] of Object.entries(machinesValue as Record<string, unknown>)) {
+          if (name === "__proto__" || name === "constructor" || name === "prototype") {
+            throw new Error(`"crossMachine.machines" name ${JSON.stringify(name)} is reserved`);
+          }
           if (!name.trim() || name.includes("@")) {
             throw new Error(`"crossMachine.machines" name ${JSON.stringify(name)} must be non-empty and must not contain "@"`);
           }
@@ -274,7 +277,8 @@ export function loadConfig(): IntercomConfig {
   }
 }
 
-function configMtime(configPath: string): number | undefined {
+/** The config file mtime in ms, or undefined when it cannot be read. Take it before loadConfig() and pass it to the reloader. */
+export function configMtime(configPath: string): number | undefined {
   try {
     return statSync(configPath).mtimeMs;
   } catch {
@@ -287,9 +291,9 @@ export interface CrossMachineConfigReloader {
   refresh(): { crossMachine: CrossMachineConfig; error?: string };
 }
 
-export function createCrossMachineConfigReloader(initial: CrossMachineConfig): CrossMachineConfigReloader {
+export function createCrossMachineConfigReloader(initial: CrossMachineConfig, initialMtime: number | undefined = configMtime(getConfigPath())): CrossMachineConfigReloader {
   let current = initial;
-  let seenMtime = configMtime(getConfigPath());
+  let seenMtime = initialMtime;
   return {
     refresh() {
       const mtime = configMtime(getConfigPath());

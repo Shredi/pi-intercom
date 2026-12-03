@@ -9,7 +9,7 @@ import { SessionListOverlay, type SessionListSelection } from "./ui/session-list
 import { HandoverPicker, type HandoverPickerResult, type RemoteSessionLister } from "./ui/handover-picker.ts";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.ts";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
-import { createCrossMachineConfigReloader, getAskTimeoutMs, getIntercomScopeId, loadConfig, setIntercomScopeId, type IntercomConfig } from "./config.ts";
+import { configMtime, createCrossMachineConfigReloader, getAskTimeoutMs, getConfigPath, getIntercomScopeId, loadConfig, setIntercomScopeId, type IntercomConfig } from "./config.ts";
 import { EXTENSION_BUS_FEATURE } from "./types.ts";
 import type { Attachment, BrokerMessage, Message, MessageControl, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.ts";
 import {
@@ -703,8 +703,9 @@ function getNamePollMs(): number {
 export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSION) {
   let client: IntercomClient | null = null;
   const wakeWithTriggerTurn = triggerTurnRunsPromptLifecycle(piVersion);
+  const configMtimeBeforeLoad = configMtime(getConfigPath());
   const config: IntercomConfig = loadConfig();
-  const crossMachineConfig = createCrossMachineConfigReloader(config.crossMachine);
+  const crossMachineConfig = createCrossMachineConfigReloader(config.crossMachine, configMtimeBeforeLoad);
   const askTimeoutMs = getAskTimeoutMs();
   const localExtensions = new Map<string, {
     registration: IntercomExtensionRegistration;

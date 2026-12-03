@@ -123,7 +123,7 @@ async function deliverViaHc(
   deps: CrossMachineDeps,
   run: CommandRunner,
 ): Promise<string> {
-  const remoteArgv = deps.machineArgv?.[machine]?.remoteArgv ?? deps.remoteArgv ?? ["pi-intercom"];
+  const remoteArgv = (deps.machineArgv && Object.hasOwn(deps.machineArgv, machine) ? deps.machineArgv[machine]?.remoteArgv : undefined) ?? deps.remoteArgv ?? ["pi-intercom"];
   const argvProblem = validateRemoteArgv(remoteArgv);
   if (argvProblem) throw new Error(`Remote argv ${argvProblem}.`);
   const deliveryTimeoutMs = deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS;
@@ -151,7 +151,7 @@ async function deliverViaHc(
       // keep the raw stderr
     }
     if (delivered.code !== 0) {
-      const hint = /cannot (start|run) [^:]+: (program not found|No such file or directory)/.test(detail)
+      const hint = /cannot (start|run) .+?: (program not found|No such file or directory)/.test(detail)
         ? ` (set crossMachine.machines.${machine}.remoteArgv in ${getConfigPath()})`
         : "";
       throw new Error(`Remote intercom delivery via ${machine} failed: hc: ${detail}${hint}`);
