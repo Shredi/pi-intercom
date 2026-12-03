@@ -656,6 +656,14 @@ Set `crossMachine.transport` to `"hc"` to route `name@machine` sends through her
 }
 ```
 
+The relay argv is chosen per machine: `crossMachine.machines.<name>.remoteArgv` (the name `hc machine ls` shows, matched exactly) is used first, then the single `crossMachine.remoteArgv`, then `["pi-intercom"]`. Each is validated the same way (1 to 8 words, no leading `-`), and a machine name must be non-empty and contain no `@`.
+
+```json
+{ "crossMachine": { "transport": "hc", "machines": { "workstation": { "remoteArgv": ["C:/Program Files/nodejs/node.exe", "<path>/pi-intercom/cli.mjs"] } } } }
+```
+
+When `hc` reports that the program could not be started on the remote machine, the error names the key to set. The extension re-reads the config file before a cross-machine send when its modification time changed; if the new file is invalid it keeps the previous settings and says so in the send result. The `pi-intercom` CLI reads the config once per run.
+
 The machine is matched exactly (case-sensitive) against `hc machine ls --json`; unknown or disabled machines fail closed. `hc` knows terminals, not Pi sessions, so no agent listing happens: the remote broker resolves `<name|uuid>` inside `relay`. Delivery runs `hc exec --on <machine> --timeout 15 -i --json -- <remoteArgv…> relay --envelope-stdin --json` with the envelope on stdin; `hc` passes the argv without a shell, so a word may contain a space (a Windows path under `Program Files`). The relay reply is read from the base64 `stdout` field of `hc`'s JSON answer.
 
 The envelope is identical to the `herdr` transport's except that a name target is not resolved to a session id (herdr resolves it locally, `hc` sends the name for the remote broker) (version 1, trust `ssh-asserted`; `hc` rides on SSH), so the receiving machine can run an unmodified upstream pi-intercom `relay`. The `/handover` picker lists `hc` machines and offers a field for the `<name|uuid>` target instead of a session list. The same timeouts and upgrade errors apply.

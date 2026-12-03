@@ -342,6 +342,7 @@ export async function runMain(argv: readonly string[] = process.argv.slice(2)): 
       transport: config.crossMachine.transport,
       hcBin: config.crossMachine.hcBin,
       remoteArgv: config.crossMachine.remoteArgv,
+      machineArgv: config.crossMachine.machines,
     }),
   });
 }

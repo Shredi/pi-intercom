@@ -5,6 +5,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 ## [Unreleased]
 
 ### Added
+- `crossMachine.machines.<name>.remoteArgv` sets the relay argv per machine for the `hc` transport; it is used before the single `crossMachine.remoteArgv`. A "program not found" error from `hc` names the key to set, and the extension re-reads the config before a cross-machine send when the file changed.
 - Extension outbox requests accept an optional boolean `noWake`. With `noWake: true` the message reaches an idle receiver without starting a new turn; a non-boolean value is rejected with `invalid_request`.
 - Sending to `name@machine` no longer requires Herdr. pi-intercom connects to the machine over SSH by that host name (including `~/.ssh/config` aliases), finds the session in that machine's intercom roster, and delivers the message there. This also reaches Pi sessions that run outside a Herdr pane on a machine saved in Herdr. The SSH connection must work without a password or host-key prompt. Thanks to [@mblarsen](https://github.com/mblarsen) for issue #194.
 - Extension channels have `unregister()`. A session can leave a namespace it registered, which frees one of its 32 extension slots and, if it owned the namespace, hands ownership to the next owner-eligible member. Thanks to [@wayne930242](https://github.com/wayne930242) for #184.
