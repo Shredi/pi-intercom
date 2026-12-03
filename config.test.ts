@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createCrossMachineConfigReloader, getConfigPath, loadConfig } from "./config.ts";
+import { configMtime, createCrossMachineConfigReloader, getConfigPath, loadConfig } from "./config.ts";
 
 async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -293,7 +293,7 @@ test("the cross-machine reloader reloads when the file changed after the mtime t
     writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["one"] } } } }));
     utimesSync(file, 1_000_000, 1_000_000);
     await withAgentDir(root, () => {
-      const before = configMtime(file);
+      const before = configMtime(getConfigPath());
       const loaded = loadConfig().crossMachine;
       // An edit lands between the first mtime and the first load.
       writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["two"] } } } }));
