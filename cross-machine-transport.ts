@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { DIRECT_SSH_OPTIONS, discoverRemoteAgent, validateRemoteArgv, type RemoteAgent, type SavedMachine } from "./cross-machine-discovery.ts";
+import { getConfigPath } from "./config.ts";
 import type { CrossMachineEnvelope, CrossMachineOrigin } from "./cross-machine-envelope.ts";
 
 export const DELIVERY_TIMEOUT_MS = 15_000;
@@ -21,6 +22,8 @@ export interface CrossMachineDeps {
   transport?: "herdr" | "hc";
   hcBin?: string;
   remoteArgv?: string[];
+  /** Per-machine relay argv (hc transport), keyed by machine name; an entry wins over `remoteArgv`. */
+  machineArgv?: Record<string, { remoteArgv: string[] } | undefined>;
   discoveryTimeoutMs?: number;
   deliveryTimeoutMs?: number;
 }
@@ -120,7 +123,7 @@ async function deliverViaHc(
   deps: CrossMachineDeps,
   run: CommandRunner,
 ): Promise<string> {
-  const remoteArgv = deps.remoteArgv ?? ["pi-intercom"];
+  const remoteArgv = (deps.machineArgv && Object.hasOwn(deps.machineArgv, machine) ? deps.machineArgv[machine]?.remoteArgv : undefined) ?? deps.remoteArgv ?? ["pi-intercom"];
   const argvProblem = validateRemoteArgv(remoteArgv);
   if (argvProblem) throw new Error(`Remote argv ${argvProblem}.`);
   const deliveryTimeoutMs = deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS;
@@ -147,7 +150,12 @@ async function deliverViaHc(
     } catch {
       // keep the raw stderr
     }
-    if (delivered.code !== 0) throw new Error(`Remote intercom delivery via ${machine} failed: hc: ${detail}`);
+    if (delivered.code !== 0) {
+      const hint = /cannot (start|run) .+?: (program not found|No such file or directory)/.test(detail)
+        ? ` (set crossMachine.machines.${machine}.remoteArgv in ${getConfigPath()})`
+        : "";
+      throw new Error(`Remote intercom delivery via ${machine} failed: hc: ${detail}${hint}`);
+    }
     throw relaySupportError(machine);
   }
   if (reply.timed_out === true) throw new Error(`Remote intercom delivery via ${machine} failed: timed out`);

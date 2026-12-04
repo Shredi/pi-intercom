@@ -9,7 +9,7 @@ import { SessionListOverlay, type SessionListSelection } from "./ui/session-list
 import { HandoverPicker, type HandoverPickerResult, type RemoteSessionLister } from "./ui/handover-picker.ts";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.ts";
 import { InlineMessageComponent } from "./ui/inline-message.ts";
-import { getAskTimeoutMs, getIntercomScopeId, loadConfig, setIntercomScopeId, type IntercomConfig } from "./config.ts";
+import { configMtime, createCrossMachineConfigReloader, getAskTimeoutMs, getConfigPath, getIntercomScopeId, loadConfig, setIntercomScopeId, type IntercomConfig } from "./config.ts";
 import { EXTENSION_BUS_FEATURE } from "./types.ts";
 import type { Attachment, BrokerMessage, Message, MessageControl, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.ts";
 import {
@@ -703,7 +703,9 @@ function getNamePollMs(): number {
 export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSION) {
   let client: IntercomClient | null = null;
   const wakeWithTriggerTurn = triggerTurnRunsPromptLifecycle(piVersion);
+  const configMtimeBeforeLoad = configMtime(getConfigPath());
   const config: IntercomConfig = loadConfig();
+  const crossMachineConfig = createCrossMachineConfigReloader(config.crossMachine, configMtimeBeforeLoad);
   const askTimeoutMs = getAskTimeoutMs();
   const localExtensions = new Map<string, {
     registration: IntercomExtensionRegistration;
@@ -1919,16 +1921,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           return { content: [{ type: "text", text: "Handover was cancelled before delivery." }], details: { error: true } };
         }
         const identity = buildPresenceIdentity(pi, connectedClient.sessionId ?? ctx.sessionManager.getSessionId());
+        const { crossMachine: sendConfig, error: configError } = crossMachineConfig.refresh();
+        const configNote = configError ? ` (config not reloaded, using the previous settings: ${configError})` : "";
         try {
           const remote = await sendCrossMachine(to!, message, {
             name: identity.name,
             sessionId: connectedClient.sessionId ?? ctx.sessionManager.getSessionId(),
-            machine: config.crossMachine.machineName,
+            machine: sendConfig.machineName,
           }, {
-            remoteCommand: config.crossMachine.remoteCommand,
-            transport: config.crossMachine.transport,
-            hcBin: config.crossMachine.hcBin,
-            remoteArgv: config.crossMachine.remoteArgv,
+            remoteCommand: sendConfig.remoteCommand,
+            transport: sendConfig.transport,
+            hcBin: sendConfig.hcBin,
+            remoteArgv: sendConfig.remoteArgv,
+            machineArgv: sendConfig.machines,
           });
           const remoteTarget = relaySenderName({ name: remote.agent.name, machine: remote.machine.label });
           pi.appendEntry("intercom_sent", {
@@ -1938,12 +1943,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
             crossMachine: true,
           });
           return {
-            content: [{ type: "text", text: `Message sent to ${remoteTarget} over SSH (origin identity is SSH-asserted)` }],
+            content: [{ type: "text", text: `Message sent to ${remoteTarget} over SSH (origin identity is SSH-asserted)${configNote}` }],
             details: { delivered: true, crossMachine: true, machine: remote.machine.label, target: remote.agent.name, trust: "ssh-asserted" },
           };
         } catch (remoteError) {
           return {
-            content: [{ type: "text", text: `Explicit cross-machine message to "${to}" was not delivered: ${getErrorMessage(remoteError)}` }],
+            content: [{ type: "text", text: `Explicit cross-machine message to "${to}" was not delivered: ${getErrorMessage(remoteError)}${configNote}` }],
             details: { error: true, crossMachine: false },
           };
         }

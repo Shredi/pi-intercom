@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { getConfigPath, loadConfig } from "./config.ts";
+import { configMtime, createCrossMachineConfigReloader, getConfigPath, loadConfig } from "./config.ts";
 
 async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -223,6 +223,83 @@ test("loadConfig rejects invalid busyDelivery values", async () => {
     writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ busyDelivery: "prompt" }));
     await withAgentDir(root, () => {
       assert.throws(() => loadConfig(), /"busyDelivery" must be "steer" or "human-first"/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig reads per-machine relay argv and ignores unknown sub-keys", async () => {
+  await withCrossMachine({ machines: { alpha: { remoteArgv: ["node", "a b/cli.mjs"], extra: 1 }, beta: { remoteArgv: ["pi-intercom"] } }, unknownKey: true }, () => {
+    const config = loadConfig().crossMachine;
+    assert.deepEqual(config.machines, { alpha: { remoteArgv: ["node", "a b/cli.mjs"] }, beta: { remoteArgv: ["pi-intercom"] } });
+    assert.deepEqual(config.remoteArgv, ["pi-intercom"]);
+  });
+  await withCrossMachine({}, () => assert.equal(loadConfig().crossMachine.machines, undefined));
+});
+
+test("loadConfig rejects bad per-machine entries and names the key", async () => {
+  const cases: Array<[unknown, RegExp]> = [
+    [{ machines: [] }, /"crossMachine.machines" must be an object/],
+    [{ machines: { alpha: [] } }, /"crossMachine.machines.alpha" must be an object/],
+    [{ machines: { alpha: {} } }, /"crossMachine.machines.alpha.remoteArgv" must be an array/],
+    [{ machines: { alpha: { remoteArgv: ["-x"] } } }, /"crossMachine.machines.alpha.remoteArgv" first word must not start with -/],
+    [{ machines: { alpha: { remoteArgv: [] } } }, /"crossMachine.machines.alpha.remoteArgv" must be an array of 1 to 8 words/],
+    [{ machines: { "": { remoteArgv: ["x"] } } }, /"crossMachine.machines" name "" must be non-empty/],
+    [JSON.parse('{"machines":{"__proto__":{"remoteArgv":["x"]}}}'), /"crossMachine.machines" name "__proto__" is reserved/],
+    [{ machines: { constructor: { remoteArgv: ["x"] } } }, /name "constructor" is reserved/],
+    [{ machines: { "a@b": { remoteArgv: ["x"] } } }, /"crossMachine.machines" name "a@b" must be non-empty and must not contain "@"/],
+  ];
+  for (const [crossMachine, pattern] of cases) {
+    await withCrossMachine(crossMachine, () => assert.throws(() => loadConfig(), pattern));
+  }
+});
+
+test("the cross-machine reloader picks up an mtime change and keeps the old config on a bad file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    const file = join(root, "intercom", "config.json");
+    const write = (text: string, seconds: number) => {
+      writeFileSync(file, text);
+      utimesSync(file, seconds, seconds);
+    };
+    write(JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["one"] } } } }), 1_000_000);
+    await withAgentDir(root, () => {
+      const reloader = createCrossMachineConfigReloader(loadConfig().crossMachine);
+      assert.deepEqual(reloader.refresh().crossMachine.machines, { alpha: { remoteArgv: ["one"] } });
+      write(JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["two"] } } } }), 1_000_100);
+      assert.deepEqual(reloader.refresh().crossMachine.machines, { alpha: { remoteArgv: ["two"] } });
+      write("{ not json", 1_000_200);
+      const failed = reloader.refresh();
+      assert.deepEqual(failed.crossMachine.machines, { alpha: { remoteArgv: ["two"] } });
+      assert.match(failed.error ?? "", /Failed to load intercom config/);
+      assert.match(reloader.refresh().error ?? "", /Failed to load intercom config/, "still reported until fixed");
+      write(JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["three"] } } } }), 1_000_300);
+      const fixed = reloader.refresh();
+      assert.equal(fixed.error, undefined);
+      assert.deepEqual(fixed.crossMachine.machines, { alpha: { remoteArgv: ["three"] } });
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the cross-machine reloader reloads when the file changed after the mtime taken before the first load", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    const file = join(root, "intercom", "config.json");
+    writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["one"] } } } }));
+    utimesSync(file, 1_000_000, 1_000_000);
+    await withAgentDir(root, () => {
+      const before = configMtime(getConfigPath());
+      const loaded = loadConfig().crossMachine;
+      // An edit lands between the first mtime and the first load.
+      writeFileSync(file, JSON.stringify({ crossMachine: { machines: { alpha: { remoteArgv: ["two"] } } } }));
+      utimesSync(file, 1_000_100, 1_000_100);
+      const reloader = createCrossMachineConfigReloader(loaded, before);
+      assert.deepEqual(reloader.refresh().crossMachine.machines, { alpha: { remoteArgv: ["two"] } });
     });
   } finally {
     rmSync(root, { recursive: true, force: true });

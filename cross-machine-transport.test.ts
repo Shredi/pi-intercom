@@ -312,3 +312,48 @@ test("hc transport reports a non-zero hc exit with a non-JSON stdout", async () 
     /via Workstation failed: hc: machine is down/,
   );
 });
+
+test("hc transport uses the per-machine relay argv before the single one", async () => {
+  const exec = async (deps: Parameters<typeof sendCrossMachine>[3]) => {
+    const calls: Call[] = [];
+    await sendCrossMachine("reviewer@Workstation", "hi", origin, {
+      run: hcRunner(() => ({ code: 0, stdout: hcReply('{"ok":true,"version":1}\n') }), calls),
+      transport: "hc",
+      ...deps,
+    });
+    return calls[1]!.args.slice(calls[1]!.args.indexOf("--") + 1, -3);
+  };
+  assert.deepEqual(await exec({ remoteArgv: ["single"], machineArgv: { Workstation: { remoteArgv: ["entry", "cli"] } } }), ["entry", "cli"]);
+  assert.deepEqual(await exec({ remoteArgv: ["single"], machineArgv: { other: { remoteArgv: ["entry"] } } }), ["single"]);
+  assert.deepEqual(await exec({}), ["pi-intercom"]);
+});
+
+test("hc transport names the config key when the relay program is not found", async () => {
+  for (const message of ["cannot start pi-intercom: program not found", "cannot run node: No such file or directory"]) {
+    const run = hcRunner(() => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { message } }) }));
+    await assert.rejects(
+      sendCrossMachine("reviewer@Workstation", "hi", origin, { run, transport: "hc" }),
+      /hc: cannot (start|run) .*\(set crossMachine\.machines\.Workstation\.remoteArgv in .*config\.json\)/,
+    );
+  }
+  const other = hcRunner(() => ({ code: 1, stdout: "", stderr: "boom" }));
+  await assert.rejects(sendCrossMachine("reviewer@Workstation", "hi", origin, { run: other, transport: "hc" }), (error: Error) => !/crossMachine\.machines/.test(error.message));
+});
+
+test("hc transport hint matches a program path with a drive letter", async () => {
+  for (const message of ["cannot start C:/Program Files/node.exe: program not found", "cannot run node: No such file or directory"]) {
+    const run = hcRunner(() => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { message } }) }));
+    await assert.rejects(
+      sendCrossMachine("reviewer@Workstation", "hi", origin, { run, transport: "hc" }),
+      /\(set crossMachine\.machines\.Workstation\.remoteArgv in .*config\.json\)/,
+    );
+  }
+});
+
+test("machine argv lookup ignores inherited properties", async () => {
+  const calls: unknown[] = [];
+  const run = hcRunner(() => ({ code: 0, stdout: hcReply('{"ok":true,"version":1}\n') }), calls as never);
+  await sendCrossMachine("reviewer@Workstation", "hi", origin, { run, transport: "hc", remoteArgv: ["single"], machineArgv: Object.create({ Workstation: { remoteArgv: ["inherited"] } }) });
+  const call = (calls as { args: string[] }[])[1]!;
+  assert.deepEqual(call.args.slice(call.args.indexOf("--") + 1, -3), ["single"]);
+});

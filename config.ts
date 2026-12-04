@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { hostname } from "os";
 import { getIntercomDirPath } from "./broker/paths.ts";
@@ -46,6 +46,8 @@ export interface CrossMachineConfig {
   hcBin: string;
   /** Program and leading arguments run on the remote machine through `hc exec`, without a shell (hc transport). */
   remoteArgv: string[];
+  /** Per-machine relay argv, keyed by the machine name `hc` knows; an entry wins over `remoteArgv` (hc transport). */
+  machines?: Record<string, { remoteArgv: string[] }>;
 }
 
 export interface IntercomConfig {
@@ -242,6 +244,29 @@ export function loadConfig(): IntercomConfig {
         if (problem) throw new Error(`"crossMachine.remoteArgv" ${problem}`);
         config.crossMachine.remoteArgv = [...(crossMachine.remoteArgv as string[])];
       }
+      if (Object.hasOwn(crossMachine, "machines")) {
+        const machinesValue = crossMachine.machines;
+        if (typeof machinesValue !== "object" || machinesValue === null || Array.isArray(machinesValue)) {
+          throw new Error(`"crossMachine.machines" must be an object`);
+        }
+        const machines: Record<string, { remoteArgv: string[] }> = {};
+        for (const [name, entry] of Object.entries(machinesValue as Record<string, unknown>)) {
+          if (name === "__proto__" || name === "constructor" || name === "prototype") {
+            throw new Error(`"crossMachine.machines" name ${JSON.stringify(name)} is reserved`);
+          }
+          if (!name.trim() || name.includes("@")) {
+            throw new Error(`"crossMachine.machines" name ${JSON.stringify(name)} must be non-empty and must not contain "@"`);
+          }
+          if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+            throw new Error(`"crossMachine.machines.${name}" must be an object`);
+          }
+          const argv = (entry as Record<string, unknown>).remoteArgv;
+          const problem = validateRemoteArgv(argv);
+          if (problem) throw new Error(`"crossMachine.machines.${name}.remoteArgv" ${problem}`);
+          machines[name] = { remoteArgv: [...(argv as string[])] };
+        }
+        config.crossMachine.machines = machines;
+      }
     }
 
     config.crossMachine = withEnvHcBin(config.crossMachine);
@@ -250,4 +275,37 @@ export function loadConfig(): IntercomConfig {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to load intercom config at ${configPath}: ${message}`, { cause: error });
   }
+}
+
+/** The config file mtime in ms, or undefined when it cannot be read. Take it before loadConfig() and pass it to the reloader. */
+export function configMtime(configPath: string): number | undefined {
+  try {
+    return statSync(configPath).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface CrossMachineConfigReloader {
+  /** Re-reads the config file when its mtime changed since the last read. A load error keeps the previous settings and is returned in `error`. */
+  refresh(): { crossMachine: CrossMachineConfig; error?: string };
+}
+
+export function createCrossMachineConfigReloader(initial: CrossMachineConfig, initialMtime: number | undefined = configMtime(getConfigPath())): CrossMachineConfigReloader {
+  let current = initial;
+  let seenMtime = initialMtime;
+  return {
+    refresh() {
+      const mtime = configMtime(getConfigPath());
+      if (mtime === seenMtime) return { crossMachine: current };
+      try {
+        current = loadConfig().crossMachine;
+        seenMtime = mtime;
+        return { crossMachine: current };
+      } catch (error) {
+        // seenMtime stays, so the next send retries and reports again until the file is fixed.
+        return { crossMachine: current, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+  };
 }
