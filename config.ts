@@ -50,6 +50,16 @@ export interface CrossMachineConfig {
   machines?: Record<string, { remoteArgv: string[] }>;
 }
 
+export type ProjectPlacement = "pane" | "space";
+
+/** How the intercom tool reaches the model: declared, or deferred for codemode scripts. */
+export type ToolExposure = "direct" | "deferred";
+
+export interface HerdrConfig {
+  /** Herdr app: where a project pane opens for a folder outside the caller's space. */
+  projectPlacement: ProjectPlacement;
+}
+
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (e.g. "npx" or "bun") */
   brokerCommand: string;
@@ -78,8 +88,16 @@ export interface IntercomConfig {
   /** Show reply hint in incoming messages (default: true) */
   replyHint: boolean;
 
+  /**
+   * Register the intercom tool without declaring it, so it costs no prompt space and is
+   * called from codemode scripts instead (default: direct).
+   */
+  toolExposure: ToolExposure;
+
   /** Cross-machine discovery and SSH relay settings. */
   crossMachine: CrossMachineConfig;
+
+  herdr: HerdrConfig;
 }
 
 export function getConfigPath(intercomDir: string = getIntercomDirPath()): string {
@@ -94,6 +112,7 @@ const defaults: IntercomConfig = {
   busyDelivery: "steer",
   enabled: true,
   replyHint: true,
+  toolExposure: "direct",
   crossMachine: {
     machineName: defaultMachineName(hostname()),
     remoteCommand: "pi-intercom",
@@ -101,6 +120,7 @@ const defaults: IntercomConfig = {
     hcBin: "hc",
     remoteArgv: ["pi-intercom"],
   },
+  herdr: { projectPlacement: "pane" },
 };
 
 function withEnvHcBin(crossMachine: CrossMachineConfig): CrossMachineConfig {
@@ -111,7 +131,7 @@ function withEnvHcBin(crossMachine: CrossMachineConfig): CrossMachineConfig {
 export function loadConfig(): IntercomConfig {
   const configPath = getConfigPath();
   if (!existsSync(configPath)) {
-    return { ...defaults, crossMachine: withEnvHcBin({ ...defaults.crossMachine, remoteArgv: [...defaults.crossMachine.remoteArgv] }) };
+    return { ...defaults, crossMachine: withEnvHcBin({ ...defaults.crossMachine, remoteArgv: [...defaults.crossMachine.remoteArgv] }), herdr: { ...defaults.herdr } };
   }
   
   try {
@@ -125,6 +145,7 @@ export function loadConfig(): IntercomConfig {
     const config: IntercomConfig = {
       ...defaults,
       crossMachine: { ...defaults.crossMachine, remoteArgv: [...defaults.crossMachine.remoteArgv] },
+      herdr: { ...defaults.herdr },
     };
 
     if (Object.hasOwn(parsedConfig, "brokerCommand")) {
@@ -189,6 +210,13 @@ export function loadConfig(): IntercomConfig {
         throw new Error(`"replyHint" must be a boolean`);
       }
       config.replyHint = parsedConfig.replyHint;
+    }
+
+    if (Object.hasOwn(parsedConfig, "toolExposure")) {
+      if (parsedConfig.toolExposure !== "direct" && parsedConfig.toolExposure !== "deferred") {
+        throw new Error(`"toolExposure" must be "direct" or "deferred"`);
+      }
+      config.toolExposure = parsedConfig.toolExposure;
     }
 
     if (Object.hasOwn(parsedConfig, "status")) {
@@ -270,6 +298,21 @@ export function loadConfig(): IntercomConfig {
     }
 
     config.crossMachine = withEnvHcBin(config.crossMachine);
+
+    if (Object.hasOwn(parsedConfig, "herdr")) {
+      const value = parsedConfig.herdr;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error(`"herdr" must be an object`);
+      }
+      const herdr = value as Record<string, unknown>;
+      if (Object.hasOwn(herdr, "projectPlacement")) {
+        if (herdr.projectPlacement !== "pane" && herdr.projectPlacement !== "space") {
+          throw new Error(`"herdr.projectPlacement" must be "pane" or "space"`);
+        }
+        config.herdr.projectPlacement = herdr.projectPlacement;
+      }
+    }
+
     return config;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

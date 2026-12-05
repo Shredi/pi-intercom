@@ -285,6 +285,22 @@ test("the cross-machine reloader picks up an mtime change and keeps the old conf
   }
 });
 
+test("loadConfig reads herdr.projectPlacement, defaulting to pane", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().herdr.projectPlacement, "pane");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ herdr: { projectPlacement: "space" } }));
+      assert.equal(loadConfig().herdr.projectPlacement, "space");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ herdr: { projectPlacement: "tab" } }));
+      assert.throws(() => loadConfig(), /"herdr.projectPlacement" must be "pane" or "space"/);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the cross-machine reloader reloads when the file changed after the mtime taken before the first load", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
   try {
@@ -300,6 +316,22 @@ test("the cross-machine reloader reloads when the file changed after the mtime t
       utimesSync(file, 1_000_100, 1_000_100);
       const reloader = createCrossMachineConfigReloader(loaded, before);
       assert.deepEqual(reloader.refresh().crossMachine.machines, { alpha: { remoteArgv: ["two"] } });
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig defaults toolExposure to direct and accepts deferred", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-config-"));
+  try {
+    mkdirSync(join(root, "intercom"), { recursive: true });
+    await withAgentDir(root, () => {
+      assert.equal(loadConfig().toolExposure, "direct");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ toolExposure: "deferred" }));
+      assert.equal(loadConfig().toolExposure, "deferred");
+      writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ toolExposure: "lazy" }));
+      assert.throws(() => loadConfig(), /"toolExposure" must be "direct" or "deferred"/);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
