@@ -264,3 +264,24 @@ test("calm on: an expanded send row renders as calm off", async () => {
   assert.equal(plainText(tool.renderCall(sendArgs, plainTheme, toolContext({ expanded: true }))), off);
   assert.equal(plainText(tool.renderResult({ content: [{ type: "text", text: "Message sent" }], details: { delivered: true } }, { isPartial: false }, plainTheme, toolContext({ expanded: true }))), resultOff);
 });
+
+test("calm on: a folded cross-machine message keeps the unverified label", () => {
+  const remote: Message = {
+    ...message,
+    crossMachine: {
+      type: "ssh-relay",
+      version: 1,
+      origin: { name: "worker", sessionId: "00000000-0000-4000-8000-000000000001", machine: "laptop" },
+      trust: "ssh-asserted",
+    },
+  };
+  const line = new InlineMessageComponent(from, remote, plainTheme as any, undefined, undefined, true, { expanded: false }, { on: true }).render(200).join("\n");
+  assert.match(line, /worker@laptop · unverified cross-machine/);
+});
+
+test("calm on: a folded message that expects a reply shows the reply affordance", () => {
+  const asking: Message = { ...message, expectsReply: true };
+  const line = new InlineMessageComponent(from, asking, plainTheme as any, "intercom reply", undefined, true, { expanded: false }, { on: true }).render(300).join("\n");
+  assert.equal(line.split("\n").length, 1);
+  assert.match(line, /To reply: intercom reply/);
+});

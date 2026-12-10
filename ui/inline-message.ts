@@ -59,9 +59,13 @@ export class InlineMessageComponent implements Component {
   // Calm view: one dim line; a click (handleMouse) expands it to the full message.
   private renderFolded(width: number): string {
     const remoteSender = this.message.crossMachine && relaySenderName(this.message.crossMachine.origin);
-    const senderName = remoteSender || this.from.name || this.from.id.slice(0, 8);
+    const senderName = remoteSender
+      ? `${remoteSender} · unverified cross-machine`
+      : this.from.name || this.from.id.slice(0, 8);
+    const replyLabel = remoteSender ? `To send a new message to ${remoteSender}:` : "To reply:";
+    const replyNote = this.message.expectsReply && this.replyCommand ? ` · ${replyLabel} ${this.replyCommand}` : "";
     const firstLine = (this.bodyText || this.message.content.text).split("\n").map((line) => line.trim()).find((line) => line.length > 0) ?? "";
-    return this.theme.fg("dim", truncateToWidth(`From ${senderName} · ${firstLine}`, width));
+    return this.theme.fg("dim", truncateToWidth(`From ${senderName} · ${firstLine}${replyNote}`, width));
   }
 
   private renderLines(width: number, collapsed: boolean): string[] {
