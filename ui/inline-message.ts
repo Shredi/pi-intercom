@@ -12,7 +12,8 @@ export class InlineMessageComponent implements Component {
   private bodyText?: string;
   private collapsedPreview?: string;
   private wrappedBody?: { width: number; lines: string[] };
-  private rendered?: { width: number; collapsed: boolean; lines: string[] };
+  private rendered?: { width: number; collapsed: boolean; calm: boolean; lines: string[] };
+  private calm: { on: boolean };
 
   constructor(
     from: SessionInfo,
@@ -22,12 +23,14 @@ export class InlineMessageComponent implements Component {
     bodyText?: string,
     collapsed = false,
     private expansionState: { expanded: boolean } = { expanded: !collapsed },
+    calm: { on: boolean } = { on: false },
   ) {
     this.from = from;
     this.message = message;
     this.theme = theme;
     this.replyCommand = replyCommand;
     this.bodyText = bodyText;
+    this.calm = calm;
   }
 
   invalidate(): void {
@@ -45,11 +48,24 @@ export class InlineMessageComponent implements Component {
 
   render(width: number): string[] {
     const collapsed = !this.expansionState.expanded;
+    const calm = this.calm.on;
     const cached = this.rendered;
-    if (cached && cached.width === width && cached.collapsed === collapsed) return cached.lines;
-    const lines = this.renderLines(width, collapsed);
-    this.rendered = { width, collapsed, lines };
+    if (cached && cached.width === width && cached.collapsed === collapsed && cached.calm === calm) return cached.lines;
+    const lines = calm && collapsed ? [this.renderFolded(width)] : this.renderLines(width, collapsed);
+    this.rendered = { width, collapsed, calm, lines };
     return lines;
+  }
+
+  // Calm view: one dim line; a click (handleMouse) expands it to the full message.
+  private renderFolded(width: number): string {
+    const remoteSender = this.message.crossMachine && relaySenderName(this.message.crossMachine.origin);
+    const senderName = remoteSender
+      ? `${remoteSender} · unverified cross-machine`
+      : this.from.name || this.from.id.slice(0, 8);
+    const replyLabel = remoteSender ? `To send a new message to ${remoteSender}:` : "To reply:";
+    const replyNote = this.message.expectsReply && this.replyCommand ? ` · ${replyLabel} ${this.replyCommand}` : "";
+    const firstLine = (this.bodyText || this.message.content.text).split("\n").map((line) => line.trim()).find((line) => line.length > 0) ?? "";
+    return this.theme.fg("dim", truncateToWidth(`From ${senderName} · ${firstLine}${replyNote}`, width));
   }
 
   private renderLines(width: number, collapsed: boolean): string[] {
