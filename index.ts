@@ -2292,6 +2292,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     });
   });
   const unsubscribeOutboxRequest = pi.events.on(INTERCOM_OUTBOX_REQUEST_EVENT, handleOutboxRequest);
+  // Calm view: pi-foreman emits this on session start and on each toggle. Subscribed here, in the factory,
+  // so an emit made before any session_start handler is honoured. The holder is read at render time.
+  const calm = { on: false };
+  const unsubscribeCalmView = pi.events.on("intercom:calm-view", (payload) => {
+    calm.on = Boolean((payload as { on?: unknown } | null)?.on);
+  });
   pi.on("session_start", (_event, ctx) => {
     if (!config.enabled) {
       return;
@@ -2304,6 +2310,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     unsubscribeSubagentControlIntercom();
     unsubscribeSubagentResultIntercom();
     unsubscribeOutboxRequest();
+    unsubscribeCalmView();
     shuttingDown = true;
     disposed = true;
     failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session shutting down");
@@ -2421,7 +2428,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       expansionState.globalExpanded = options.expanded;
       expansionState.expanded = options.expanded;
     }
-    return new InlineMessageComponent(details.from, details.message, theme, details.replyCommand, details.bodyText, !options.expanded, expansionState);
+    return new InlineMessageComponent(details.from, details.message, theme, details.replyCommand, details.bodyText, !options.expanded, expansionState, calm);
   });
 
   pi.on("tool_result", (event) => {
@@ -3168,6 +3175,10 @@ Usage:
       const target = typeof context.state.recipientLabel === "string"
         ? context.state.recipientLabel
         : typeof args.to === "string" && args.to.trim() ? args.to.trim() : undefined;
+      // Calm view: a failed send keeps its full call row (renderResult sets state.failed).
+      if (calm.on && !context.expanded && !context.isError && !context.state.failed) {
+        return new Text(theme.fg("dim", `intercom ${action}${target ? ` → ${target}` : ""}`), 0, 0);
+      }
       const messageText = context.expanded && typeof args.message === "string"
         ? args.message
         : previewText(args.message, 96);
@@ -3197,6 +3208,14 @@ Usage:
         return new Text(theme.fg("warning", "Intercom working..."), 0, 0);
       }
       const failed = Boolean(context.isError || details?.error === true || details?.delivered === false);
+      if (calm.on) {
+        // renderCall runs before the result arrives, so the result records the failed flag for its next render.
+        if (Boolean(context.state.failed) !== failed) {
+          context.state.failed = failed;
+          queueMicrotask(() => context.invalidate());
+        }
+        if (!context.expanded && !failed) return new Text("", 0, 0);
+      }
       let text = failed ? theme.fg("error", "✗ ") : theme.fg("success", "✓ ");
       if (details?.roster && !failed && !context.expanded) {
         // Collapsed rows are display-only; the model still receives the full roster text.
