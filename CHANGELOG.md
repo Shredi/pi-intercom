@@ -8,6 +8,9 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - `crossMachine.machines.<name>.remoteArgv` sets the relay argv per machine for the `hc` transport; it is used before the single `crossMachine.remoteArgv`. A "program not found" error from `hc` names the key to set, and the extension re-reads the config before a cross-machine send when the file changed.
 - Extension outbox requests accept an optional boolean `noWake`. With `noWake: true` the message reaches an idle receiver without starting a new turn; a non-boolean value is rejected with `invalid_request`.
 
+### Fixed
+- The broker no longer exits when it logs a socket error after the Pi session that started it has closed.
+
 ## [0.19.0] - 2026-11-23
 
 ### Highlights
