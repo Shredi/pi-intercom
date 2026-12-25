@@ -1,4 +1,4 @@
-import { BorderedLoader, defineTool, VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { BorderedLoader, defineTool, VERSION, type BoundaryContextPreview, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { randomUUID } from "crypto";
 import { Type } from "typebox";
@@ -34,7 +34,10 @@ import { homedir } from "node:os";
 import { join as joinPath, resolve as resolvePath } from "node:path";
 import { sameCwd } from "./cwd.ts";
 import { formatContextUsage } from "./format-context.ts";
-import { currentHerdrHost, openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
+import { openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.ts";
+import { currentHost, hostNames } from "./hosts/index.ts";
+import { registrationHostFields } from "./broker/host-fields.ts";
+import { locationText } from "./ui/host-display.ts";
 import { relaySenderName } from "./cross-machine-envelope.ts";
 import { runCommand, sendCrossMachine } from "./cross-machine-transport.ts";
 import { listMachineAgents, listSavedMachines, parseCrossMachineTarget } from "./cross-machine-discovery.ts";
@@ -175,13 +178,30 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Pi 1.2.0 runs before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581) and marks
-// the session busy as soon as such a run starts. An unparseable version counts as older Pi.
-function triggerTurnRunsPromptLifecycle(piVersion: string): boolean {
+/** An unparseable version counts as older Pi. */
+function piAtLeast(piVersion: string, major: number, minor: number): boolean {
   const match = /^(\d+)\.(\d+)\./.exec(piVersion);
-  if (!match) return false;
-  const major = Number(match[1]);
-  return major > 1 || (major === 1 && Number(match[2]) >= 2);
+  return match !== null && (Number(match[1]) > major || (Number(match[1]) === major && Number(match[2]) >= minor));
+}
+
+function isIntercomContextMessage(message: BoundaryContextPreview["pendingMessages"][number]): boolean {
+  return message.role === "custom" && message.customType === "intercom_message";
+}
+
+/** An intercom message after the last assistant message in the context, or one Pi has not appended yet. */
+function hasUnreadIntercomMessage(context: BoundaryContextPreview): boolean {
+  const messages = context.contextMessages;
+  const lastReply = messages.findLastIndex((message) => message.role === "assistant");
+  return messages.slice(lastReply + 1).some(isIntercomContextMessage) || context.pendingMessages.some(isIntercomContextMessage);
+}
+
+/**
+ * The same check on the session branch, for an idle session with no boundary preview. Branch entries, unlike context
+ * messages, keep a message that a compaction summarized.
+ */
+function branchHasUnreadIntercomMessage(entries: readonly SessionEntry[]): boolean {
+  const lastReply = entries.findLastIndex((entry) => entry.type === "message" && entry.message.role === "assistant");
+  return entries.slice(lastReply + 1).some((entry) => entry.type === "custom_message" && entry.customType === "intercom_message");
 }
 
 export function explicitCrossMachineSendRestriction(
@@ -661,22 +681,15 @@ function sessionDeliveryTarget(session: SessionInfo, sessions: SessionInfo[]): D
     label: formatSessionLabel(session, duplicateSessionNames(sessions), sessionIdPrefixes(sessions).get(session.id)),
   };
 }
-function formatHerdrLocation(session: SessionInfo): string {
-  const location = session.herdrLocation;
-  if (!location) return "";
-  if (location.status === "not_hosted") return "not under Herdr";
-  if (location.status === "unavailable") return `Herdr location unavailable: ${location.reason} (pane ${location.paneId})`;
-  return `Herdr ${location.workspace.label} [${location.workspace.id}] / ${location.tab.label} [${location.tab.id}] / pane ${location.paneId}`;
-}
 function formatSessionListRow(session: SessionInfo, currentCwd: string, isSelf: boolean, idPrefix: string): string {
   const name = session.name || "Unnamed session";
   const tags = [isSelf ? "self" : session.cwd === currentCwd ? "same cwd" : undefined, session.status]
     .filter((tag): tag is string => Boolean(tag));
   const suffix = tags.length ? ` [${tags.join(", ")}]` : "";
   const pane = session.tmuxPane ? ` · tmux ${session.tmuxPane}` : "";
-  const herdrLocation = formatHerdrLocation(session);
-  const herdr = herdrLocation ? ` · ${herdrLocation}` : "";
-  return `• ${name} (${idPrefix}) — ${session.cwd} (${session.model}${formatContextUsage(session)}${pane})${herdr}${suffix}`;
+  const place = locationText(session, "full");
+  const location = place ? ` · ${place}` : "";
+  return `• ${name} (${idPrefix}) — ${session.cwd} (${session.model}${formatContextUsage(session)}${pane})${location}${suffix}`;
 }
 function previewText(value: unknown, maxLength = 72): string | undefined {
   if (typeof value !== "string") {
@@ -726,10 +739,18 @@ function getNamePollMs(): number {
 }
 export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSION) {
   let client: IntercomClient | null = null;
-  const wakeWithTriggerTurn = triggerTurnRunsPromptLifecycle(piVersion);
+  // Pi 1.2.0 runs before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581) and marks
+  // the session busy as soon as such a run starts.
+  const wakeWithTriggerTurn = piAtLeast(piVersion, 1, 2);
+  // Pi's steering queue is cleared by Esc, Alt+Up and tree navigation, which dropped a peer message steered into
+  // a busy run without a trace. Pi 0.84.4 holds a custom message sent with triggerTurn: false during a run and
+  // appends it at the next turn boundary or as the run ends, also after an abort (pi#8537), and 0.87.0 added
+  // agent_before_settle, where a run can take one more turn.
+  const busyWaitsForBoundary = piAtLeast(piVersion, 0, 87);
   const configMtimeBeforeLoad = configMtime(getConfigPath());
   const config: IntercomConfig = loadConfig();
   const crossMachineConfig = createCrossMachineConfigReloader(config.crossMachine, configMtimeBeforeLoad);
+  let noWakeTimer: NodeJS.Timeout | null = null;
   const askTimeoutMs = getAskTimeoutMs();
   const localExtensions = new Map<string, {
     registration: IntercomExtensionRegistration;
@@ -751,9 +772,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
   let reconnectPromiseGeneration: number | null = null;
   let startupConnectTimer: NodeJS.Timeout | null = null;
   let reconnectAttempt = 0;
-  // Retrying a held session id cannot succeed until its holder exits, so background reconnects stop
-  // until the next session start (/reload) or a successful manual connect.
-  let sessionHeldBlocked = false;
+  // A held session id keeps retrying on the reconnect backoff so it rejoins once its holder exits;
+  // this only keeps the warning to one per hold.
+  let sessionHeldNotified = false;
   let shuttingDown = false;
   let disposed = true;
   let runtimeStarted = false;
@@ -1064,15 +1085,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
 
     const identity = buildPresenceIdentity(pi, currentIntercomSessionId ?? currentSessionId);
     const tmuxPane = currentTmuxPane();
-    // Herdr TUI exports a launch-time pane alias whose visible id changes when
-    // the pane moves, so registration also carries the stable Pi session file and
-    // the broker resolves both against a fresh snapshot. The Herdr app's
-    // herdr-core terminal address is stable across moves. Workspace and tab are
-    // never registered.
-    const herdrHost = currentHerdrHost();
-    const herdrPaneId = herdrHost?.kind === "tui" ? herdrHost.paneId : undefined;
-    const herdrTerminalId = herdrHost?.kind === "app" ? herdrHost.terminalId : undefined;
-    const herdrSessionPath = herdrPaneId ? liveContext.sessionManager.getSessionFile() : undefined;
+    // Registration carries the pane the host detected, never its workspace or
+    // tab: the broker resolves those live on each list. The getter lets only a
+    // host that joins its panes on the Pi session file read it.
+    const detected = currentHost(process.env, { get sessionFile() { return liveContext.sessionManager.getSessionFile(); } });
     return {
       ...identity,
       cwd: liveContext.cwd,
@@ -1082,9 +1098,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       lastActivity: Date.now(),
       status: currentStatus(),
       ...(tmuxPane ? { tmuxPane } : {}),
-      ...(herdrPaneId ? { herdrPaneId } : {}),
-      ...(herdrTerminalId ? { herdrTerminalId } : {}),
-      ...(herdrSessionPath ? { herdrSessionPath } : {}),
+      ...registrationHostFields(detected),
       // handleIncomingMessage confirms every message it accepts; one that lands mid-reload goes unconfirmed.
       acknowledgesReceipts: true,
       ...(localExtensions.size > 0
@@ -1277,7 +1291,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
 
       let activeClient: IntercomClient;
       try {
-        activeClient = await ensureConnected("background");
+        activeClient = await ensureConnected();
       } catch (error) {
         settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
         return;
@@ -1415,8 +1429,17 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         display: true,
         details: deliveredEntry,
       },
-      startTurn ? { triggerTurn: true } : trigger ? undefined : { deliverAs: "steer" }
+      startTurn
+        ? { triggerTurn: true }
+        : trigger ? undefined
+        : delivery === "steer" && busyWaitsForBoundary ? { triggerTurn: false }
+        : { deliverAs: "steer" }
     );
+    // Only a message that would have started a turn without noWake: inboundTrigger still applies.
+    if (delivery === "trigger" && !trigger && entry.message.noWake && config.noWakeDelayMs !== undefined
+      && shouldTriggerInboundMessage({ ...entry, message: { ...entry.message, noWake: false } })) {
+      scheduleNoWakeWake(generation, config.noWakeDelayMs);
+    }
     // Pi before 1.2.0 skips before_agent_start for sendMessage({ triggerTurn: true }) turns (pi#5581),
     // so wake an idle session there with a user prompt that runs the normal prompt lifecycle.
     if (!wakeWithTriggerTurn && triggerContext?.isIdle() && !isIdleWakePending(triggerContext.sessionManager)) {
@@ -1425,8 +1448,33 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
     emitMessageReceipt(injectedMessage.id, "injected");
   }
-  function sendIncomingBrokerMessage(entry: InboundMessageEntry, delivery: "trigger" | "steer", generation = runtimeGeneration): void {
-    sendIncomingMessage(entry, delivery, generation);
+  function clearNoWakeTimer(): void {
+    if (noWakeTimer) clearTimeout(noWakeTimer);
+    noWakeTimer = null;
+  }
+  // noWakeDelayMs: a noWake message that an idle session took without a turn starts one after the delay, unless a turn
+  // has read it by then. Messages that come meanwhile share the one wake.
+  function scheduleNoWakeWake(generation: number, delayMs: number): void {
+    if (noWakeTimer) return;
+    noWakeTimer = setTimeout(() => {
+      noWakeTimer = null;
+      const ctx = getLiveContext(runtimeContext, generation);
+      if (!ctx) return;
+      // Busy without a run (compaction), or another wake on its way: look again later, at least 100 ms on so a 0 delay
+      // cannot spin. A run start clears the timer.
+      if (!ctx.isIdle() || isIdleWakePending(ctx.sessionManager)) {
+        scheduleNoWakeWake(generation, Math.max(delayMs, 100));
+        return;
+      }
+      if (!branchHasUnreadIntercomMessage(ctx.sessionManager.getBranch())) return;
+      if (wakeWithTriggerTurn) {
+        pi.sendMessage({ customType: "intercom_wake", content: "New intercom message above.", display: false }, { triggerTurn: true });
+        return;
+      }
+      reserveIdleWake(ctx.sessionManager);
+      pi.sendUserMessage("New intercom message above.", { deliverAs: "steer" });
+    }, delayMs);
+    noWakeTimer.unref();
   }
   function deliverIncomingBrokerMessage(entry: InboundMessageEntry, ctx: ExtensionContext, generation: number): void {
     const activeContext = getLiveContext(ctx, generation);
@@ -1453,10 +1501,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         }
         return;
       }
-      sendIncomingBrokerMessage(entry, "steer", generation);
+      sendIncomingMessage(entry, "steer", generation);
       return;
     }
-    sendIncomingBrokerMessage(entry, "trigger", generation);
+    sendIncomingMessage(entry, "trigger", generation);
   }
   function flushHeldInboundMessages(ctx: ExtensionContext, generation: number): void {
     if (!getLiveContext(ctx, generation)) return;
@@ -1646,7 +1694,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     }
   }
   function scheduleReconnect(): void {
-    if (disposed || shuttingDown || sessionHeldBlocked || reconnectTimer || reconnectPromise || !getLiveContext()) {
+    if (disposed || shuttingDown || reconnectTimer || reconnectPromise || !getLiveContext()) {
       return;
     }
     const scheduledGeneration = runtimeGeneration;
@@ -1656,15 +1704,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         return;
       }
       reconnectAttempt += 1;
-      void ensureConnected("background").catch(() => {
-        // ensureConnected("background") already queued the next retry.
-      });
+      // ensureConnected() already queued the next retry.
+      void ensureConnected().catch(() => undefined);
     }, getReconnectDelayMs());
   }
   function reportSessionHeld(ctx: ExtensionContext, generation: number, error: IntercomSessionHeldError): void {
-    if (sessionHeldBlocked || !getLiveContext(ctx, generation)) return;
-    sessionHeldBlocked = true;
-    const message = `Intercom is offline: session id ${currentIntercomSessionId} is held by process ${error.holder.pid} in ${error.holder.cwd}. Close that session and run /reload, or give this session its own PI_INTERCOM_STABLE_ID.`;
+    if (sessionHeldNotified || !getLiveContext(ctx, generation)) return;
+    sessionHeldNotified = true;
+    const message = `Intercom is offline: session id ${currentIntercomSessionId} is held by process ${error.holder.pid} in ${error.holder.cwd}. This session rejoins automatically once that session closes, or give it its own PI_INTERCOM_STABLE_ID.`;
     notifyIfLive(ctx, message, "warning", generation);
     pi.appendEntry("intercom_session_held", {
       sessionId: currentIntercomSessionId,
@@ -1673,7 +1720,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       timestamp: Date.now(),
     });
   }
-  async function ensureConnected(reason: "startup" | "background" | "tool" | "overlay"): Promise<IntercomClient> {
+  async function ensureConnected(): Promise<IntercomClient> {
     if (!config.enabled) {
       throw new Error("Intercom disabled");
     }
@@ -1696,7 +1743,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       const nextClient = new IntercomClient();
       client = nextClient;
       attachClientHandlers(nextClient);
-      let retryAfterFailure = false;
       try {
         await spawnBrokerIfNeeded(config.brokerCommand, config.brokerArgs);
         await nextClient.connect(buildRegistration(), currentIntercomSessionId ?? currentSessionId);
@@ -1706,7 +1752,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         }
         client = nextClient;
         reconnectAttempt = 0;
-        sessionHeldBlocked = false;
+        sessionHeldNotified = false;
         return nextClient;
       } catch (error) {
         if (client === nextClient) {
@@ -1715,15 +1761,16 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
         if (error instanceof IntercomSessionHeldError) {
           reportSessionHeld(contextAtStart, generationAtStart, error);
         }
-        retryAfterFailure = reason === "background";
         throw toError(error);
       } finally {
         if (reconnectPromise === nextReconnectPromise) {
           reconnectPromise = null;
           reconnectPromiseGeneration = null;
         }
-        // scheduleReconnect() skips while reconnectPromise is set, so queue the retry only after clearing it.
-        if (retryAfterFailure && getLiveContext(contextAtStart, generationAtStart)) {
+        // scheduleReconnect() skips while reconnectPromise is set, so queue the retry only after
+        // clearing it. Every failed connect queues one, because ensureConnected() cancels any
+        // pending retry when it starts.
+        if (!client?.isConnected() && getLiveContext(contextAtStart, generationAtStart)) {
           scheduleReconnect();
         }
       }
@@ -1883,15 +1930,16 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       targetCwd,
       ...(options.to ? { to: options.to } : {}),
     });
-    if (existing.kind === "found" && existing.session) {
+    if (existing.kind === "found") {
       return sessionDeliveryTarget(existing.session, sessions);
     }
     if (!options.openProjectPaneIfMissing) {
-      throw new Error(`${existing.reason ?? `No intercom session is connected in ${targetCwd}.`} If the user wants a long-lived peer there in its own Herdr pane, pass openProjectPaneIfMissing: true; otherwise tell the user no session is running there.`);
+      throw new Error(`${existing.reason} If the user wants a long-lived peer there in its own ${hostNames()} pane, pass openProjectPaneIfMissing: true; otherwise tell the user no session is running there.`);
     }
 
     const beforeSessionIds = new Set(sessions.map((session) => session.id));
-    const projectPane = await openProjectPane({ cwd: targetCwd, focus: options.focus, placement: config.herdr.projectPlacement, signal: options.signal });
+    const choice = { explicit: config.projectPlacement, inherited: { "herdr-app": config.herdr.projectPlacement } };
+    const projectPane = await openProjectPane({ cwd: targetCwd, focus: options.focus, choice, signal: options.signal });
     const session = await waitForProjectSession(activeClient, {
       projectRoot: projectPane.projectRoot,
       currentSessionId,
@@ -1992,7 +2040,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           };
         } catch (remoteError) {
           return {
-            content: [{ type: "text", text: `Explicit cross-machine message to "${to}" was not delivered: ${getErrorMessage(remoteError)}${configNote}` }],
+            content: [{ type: "text", text: `Explicit cross-machine send to "${to}" failed: ${getErrorMessage(remoteError)}${configNote}` }],
             details: { error: true, crossMachine: false },
           };
         }
@@ -2072,7 +2120,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
           text: result.delivery === "queued"
             ? queuedText(display, inferredAsk ? "reply (inferred from pending ask)" : "message")
             : target.projectPane
-              ? `Opened Herdr project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
+              ? `Opened project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
               : `${inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${display}${resolution}`}${result.demoted ? `. ${LATE_REPLY_NOTE}` : ""}`,
         }],
         details: {
@@ -2150,12 +2198,14 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     runtimeGeneration += 1;
     outboxRequestIds.clear();
     reconnectAttempt = 0;
-    sessionHeldBlocked = false;
+    sessionHeldNotified = false;
     clearReconnectTimer();
     clearStartupConnectTimer();
     clearNamePollTimer();
     rejectReplyWaiter(new Error("Session replaced"));
     replyTracker.reset();
+    // The replaced session's timer would hold off the next session's wake and then find no live context.
+    clearNoWakeTimer();
     if (previousClient) {
       client = null;
       void previousClient.disconnect().catch(() => undefined);
@@ -2187,12 +2237,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       if (!getLiveContext(ctx, startupGeneration)) {
         return;
       }
-      void ensureConnected("startup").catch(() => {
-        if (!getLiveContext(ctx, startupGeneration)) {
-          return;
-        }
-        scheduleReconnect();
-      });
+      // ensureConnected() already queued the next retry.
+      void ensureConnected().catch(() => undefined);
     }, 0);
   }
   function emitResultDelivery(requestId: string | undefined, delivered: boolean, error?: unknown): void {
@@ -2227,7 +2273,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       let activeClient: IntercomClient;
       let target: string;
       try {
-        activeClient = await ensureConnected("background");
+        activeClient = await ensureConnected();
         target = (await resolveSessionTarget(activeClient, parsed.to))?.id ?? parsed.to;
       } catch (error) {
         if (!relayStillLive()) return;
@@ -2321,6 +2367,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
     restoreIntercomSessionId();
     rejectReplyWaiter(new Error("Session shutting down"));
     replyTracker.reset();
+    clearNoWakeTimer();
     agentRunning = false;
     expireHeldInboundMessages("session shut down before injection");
     activeTools.clear();
@@ -2343,14 +2390,22 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
       && event.message.stopReason !== "aborted" && event.message.stopReason !== "error"
       && heldInboundMessages.length > 0 && agentRunning
       && !ctx.isIdle() && !ctx.hasPendingMessages() && getLiveContext(ctx)) {
-      sendIncomingBrokerMessage(heldInboundMessages.shift()!, "steer", runtimeGeneration);
+      sendIncomingMessage(heldInboundMessages.shift()!, "steer");
       if (heldInboundMessages.length === 0) clearHeldInboundTimer();
     }
+  });
+  // A message Pi appended as a busy run ended (busyWaitsForBoundary) would otherwise wait for the next prompt. As the
+  // steering queue did, this also continues a run that ended in a provider error. Pi skips this boundary after Esc.
+  pi.on("agent_before_settle", (event) => {
+    if (!busyWaitsForBoundary || !getLiveContext()) return undefined;
+    return event.context.canContinue && hasUnreadIntercomMessage(event.context) ? { continue: true } : undefined;
   });
   pi.on("agent_start", (_event, ctx) => {
     if (!getLiveContext(ctx)) {
       return;
     }
+    // This turn reads every message that came without waking the session.
+    clearNoWakeTimer();
     releaseIdleWake(ctx.sessionManager);
     agentRunning = true;
     if (runtimeContext) flushHeldInboundMessages(runtimeContext, runtimeGeneration);
@@ -2507,7 +2562,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, piVersion = VERSIO
 
         let connectedClient: IntercomClient;
         try {
-          connectedClient = await ensureConnected("tool");
+          connectedClient = await ensureConnected();
         } catch (error) {
           return {
             content: [{ type: "text", text: `Intercom not connected: ${getErrorMessage(error)}` }],
@@ -2724,10 +2779,10 @@ Usage:
   intercom({ action: "list-cwd", cwd: "/path" })  → List sessions in a specific directory
   intercom({ action: "send", to: "name-or-id", message: "..." })  → Send message
   intercom({ action: "send", to: "name-or-id", message: "...", noWake: true }) → Information only: an idle receiver reads it on its next turn instead of starting one
-  intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible Herdr project pane when needed, then send
+  intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible ${hostNames()} project pane when needed, then send
   intercom({ action: "ask", to: "name-or-id", message: "..." })   → Ask and wait for reply
   intercom({ action: "handover", to: "name-or-id", message: "next task" }) → Summarize this session and hand it over; the receiver acts on it
-  intercom({ action: "handover", cwd: "/path", openProjectPaneIfMissing: true }) → Hand over to the session in that project, opening a Herdr pane when needed
+  intercom({ action: "handover", cwd: "/path", openProjectPaneIfMissing: true }) → Hand over to the session in that project, opening a ${hostNames()} pane when needed
   intercom({ action: "cancel", messageId: "..." })                 → Request cancellation of a sent message
   intercom({ action: "reply", message: "..." })                      → Reply to the active/single pending ask
   intercom({ action: "pending" })                                      → List unresolved inbound asks
@@ -2767,16 +2822,16 @@ Usage:
         description: "Working directory filter for 'list-cwd'. For send/ask/handover, scopes target lookup to that directory; omit 'to' to target the sole live peer there. Absolute, or relative to the current session's cwd; '.' means the current cwd.",
       })),
       openProjectPaneIfMissing: Type.Optional(Type.Boolean({
-        description: "For send/ask/handover with cwd, open a visible Herdr project pane and launch Pi there when no matching live session is connected.",
+        description: `For send/ask/handover with cwd, open a visible ${hostNames()} project pane and launch Pi there when no matching live session is connected.`,
       })),
       focus: Type.Optional(Type.Boolean({
-        description: "For openProjectPaneIfMissing, focus the new Herdr pane. Defaults to true.",
+        description: "For openProjectPaneIfMissing, focus the new pane. Defaults to true.",
       })),
       workspaceId: Type.Optional(Type.String({
-        description: "For 'list': only show peers in this Herdr workspace ID.",
+        description: "For 'list': only show peers in this workspace: a Herdr workspace or Rex session ID, the first bracketed ID in a `list` location.",
       })),
       tabId: Type.Optional(Type.String({
-        description: "For 'list': only show peers in this Herdr tab ID.",
+        description: "For 'list': only show peers in this tab: a Herdr tab or Rex window ID, the second bracketed ID in a `list` location.",
       })),
       noWake: Type.Optional(Type.Boolean({
         description: "For 'send' only: true delivers the message without starting a turn in an idle receiver; it reads the message on its next turn. Use for information that needs no action or reply. Ignored when the send is a reply to an ask.",
@@ -2786,7 +2841,7 @@ Usage:
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       let connectedClient: IntercomClient;
       try {
-        connectedClient = await ensureConnected("tool");
+        connectedClient = await ensureConnected();
       } catch (error) {
         return {
           content: [{ type: "text", text: `Intercom not connected: ${getErrorMessage(error)}` }],
@@ -2806,9 +2861,9 @@ Usage:
             const currentSession = sessions.find(s => s.id === mySessionId);
             const location = [workspaceId && `workspace: ${workspaceId}`, tabId && `tab: ${tabId}`].filter(Boolean).join(", ");
             const otherSessions = sessions.filter((s) => s.id !== mySessionId && (!location || (
-              s.herdrLocation?.status === "current"
-              && (!workspaceId || s.herdrLocation.workspace.id === workspaceId)
-              && (!tabId || s.herdrLocation.tab.id === tabId)
+              s.hostLocation?.status === "current"
+              && (!workspaceId || s.hostLocation.workspace.id === workspaceId)
+              && (!tabId || s.hostLocation.tab.id === tabId)
             )));
 
             if (!currentSession) {
@@ -2822,7 +2877,7 @@ Usage:
             const currentSection = `**Current session:**\n${formatSessionListRow(currentSession, currentSession.cwd, true, prefixes.get(currentSession.id)!)}`;
             const otherHeading = location ? `**Other sessions (${location}):**` : "**Other sessions:**";
             const otherSection = otherSessions.length === 0
-              ? `${otherHeading}\n${location ? "No other sessions in this Herdr location." : "No other sessions connected."}`
+              ? `${otherHeading}\n${location ? "No other sessions in this location." : "No other sessions connected."}`
               : `${otherHeading}\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
 
             return {
@@ -3251,7 +3306,7 @@ Usage:
     if (!liveContext) return;
     let contactClient: IntercomClient;
     try {
-      contactClient = await ensureConnected("tool");
+      contactClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", commandGeneration);
       return;
@@ -3350,12 +3405,8 @@ Usage:
     await previousClient?.disconnect().catch(() => undefined);
     if (!getLiveContext(liveContext, commandGeneration)) return;
     try {
-      await ensureConnected("background");
+      await ensureConnected();
     } catch (error) {
-      if (getLiveContext(liveContext, commandGeneration)) {
-        // A tool connect that started during the switch may own this failed attempt, and it does not retry.
-        scheduleReconnect();
-      }
       notifyCommand(liveContext, `Switched to intercom pool ${requested}, but intercom is unavailable: ${getErrorMessage(error)}. Retrying in the background.`, "warning", commandGeneration);
       return;
     }
@@ -3385,7 +3436,7 @@ Usage:
   async function openHandoverPicker(ctx: ExtensionContext, generation: number, preselectSessionId?: string): Promise<void> {
     let pickerClient: IntercomClient;
     try {
-      pickerClient = await ensureConnected("tool");
+      pickerClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", generation);
       return;
@@ -3449,7 +3500,7 @@ Usage:
   ): Promise<void> {
     let handoverClient: IntercomClient;
     try {
-      handoverClient = await ensureConnected("tool");
+      handoverClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", generation);
       return;
@@ -3483,7 +3534,7 @@ Usage:
     }
 
     try {
-      handoverClient = await ensureConnected("tool");
+      handoverClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", generation);
       return;
@@ -3500,7 +3551,7 @@ Usage:
 
     let overlayClient: IntercomClient;
     try {
-      overlayClient = await ensureConnected("overlay");
+      overlayClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", overlayGeneration);
       return;
@@ -3542,7 +3593,7 @@ Usage:
     const selectedSession = selection.session;
 
     try {
-      overlayClient = await ensureConnected("overlay");
+      overlayClient = await ensureConnected();
     } catch (error) {
       notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", overlayGeneration);
       return;

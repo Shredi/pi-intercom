@@ -50,14 +50,14 @@ export interface CrossMachineConfig {
   machines?: Record<string, { remoteArgv: string[] }>;
 }
 
-export type ProjectPlacement = "pane" | "space";
+export type ProjectPlacement = "pane" | "tab" | "space";
 
 /** How the intercom tool reaches the model: declared, or deferred for codemode scripts. */
 export type ToolExposure = "direct" | "deferred";
 
 export interface HerdrConfig {
-  /** Herdr app: where a project pane opens for a folder outside the caller's space. */
-  projectPlacement: ProjectPlacement;
+  /** Herdr app only: the older placement setting, used when the top-level projectPlacement is unset. */
+  projectPlacement: Exclude<ProjectPlacement, "tab">;
 }
 
 export interface IntercomConfig {
@@ -75,6 +75,12 @@ export interface IntercomConfig {
 
   /** Delivery priority for peers arriving during interactive agent runs */
   busyDelivery: BusyDeliveryPolicy;
+
+  /**
+   * How long an idle session waits before a message sent with noWake starts a turn anyway, unless a turn read it by
+   * then. Unset: a noWake message never starts a turn. 0: it starts one at once.
+   */
+  noWakeDelayMs?: number;
 
   /** Optional custom status suffix shown after automatic lifecycle status */
   status?: string;
@@ -96,6 +102,9 @@ export interface IntercomConfig {
 
   /** Cross-machine discovery and SSH relay settings. */
   crossMachine: CrossMachineConfig;
+
+  /** Where a project pane opens; a host that can't open it there fails. Unset: beside the caller, or herdr.projectPlacement in the Herdr app. */
+  projectPlacement?: ProjectPlacement;
 
   herdr: HerdrConfig;
 }
@@ -205,6 +214,15 @@ export function loadConfig(): IntercomConfig {
       config.busyDelivery = parsedConfig.busyDelivery;
     }
 
+    if (Object.hasOwn(parsedConfig, "noWakeDelayMs")) {
+      const value = parsedConfig.noWakeDelayMs;
+      // setTimeout fires at once for a delay that does not fit a 32-bit signed integer.
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 2_147_483_647) {
+        throw new Error(`"noWakeDelayMs" must be a non-negative integer number of milliseconds`);
+      }
+      config.noWakeDelayMs = value;
+    }
+
     if (Object.hasOwn(parsedConfig, "replyHint")) {
       if (typeof parsedConfig.replyHint !== "boolean") {
         throw new Error(`"replyHint" must be a boolean`);
@@ -311,6 +329,14 @@ export function loadConfig(): IntercomConfig {
         }
         config.herdr.projectPlacement = herdr.projectPlacement;
       }
+    }
+
+    if (Object.hasOwn(parsedConfig, "projectPlacement")) {
+      const placement = parsedConfig.projectPlacement;
+      if (placement !== "pane" && placement !== "tab" && placement !== "space") {
+        throw new Error(`"projectPlacement" must be "pane", "tab", or "space"`);
+      }
+      config.projectPlacement = placement;
     }
 
     return config;

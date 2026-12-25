@@ -39,13 +39,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export const runCommand: CommandRunner = (command, args, input, timeoutMs) => new Promise((resolve, reject) => {
-  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+  // Discovery has no payload; an unused pipe can fail during teardown even
+  // after the command succeeds. Keep strict pipe checks for explicit input.
+  const child = spawn(command, args, { stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   let timedOut = false;
   let settled = false;
   let stdinError: Error | undefined;
-  let stdinClosed = false;
+  let stdinClosed = child.stdin === null;
   let exitCode: number | null | undefined;
   const cleanup = () => {
     if (timer) clearTimeout(timer);
@@ -82,29 +84,50 @@ export const runCommand: CommandRunner = (command, args, input, timeoutMs) => ne
   child.on("close", onClose);
   // stdin errors belong to the pipe, not the ChildProcess. Wait for both to
   // close so a late write error cannot turn incomplete input into success.
-  child.stdin.on("error", (error) => { stdinError = error; });
-  child.stdin.on("close", () => {
-    stdinClosed = true;
-    finish();
-  });
-  // Only this callback sees ECANCELED when stdin is destroyed without an 'error' event
-  // (the child exits 0 while another process still holds the pipe).
-  child.stdin.end(input, (error?: Error | null) => {
-    if (error) stdinError ??= error;
-  });
+  if (child.stdin) {
+    child.stdin.on("error", (error) => { stdinError = error; });
+    child.stdin.on("close", () => {
+      stdinClosed = true;
+      finish();
+    });
+    // Only this callback sees ECANCELED when stdin is destroyed without an 'error' event
+    // (the child exits 0 while another process still holds the pipe).
+    child.stdin.end(input, (error?: Error | null) => {
+      if (error) stdinError ??= error;
+    });
+  }
 });
 
-function relaySupportError(machine: string): Error {
-  return new Error(`Remote pi-intercom on "${machine}" has no compatible relay support and needs upgrading.`);
+function relaySupportError(machine: string, detail?: string): Error {
+  return new Error(`Remote pi-intercom on "${machine}" has no compatible relay support and needs upgrading${detail ? ` (${detail})` : ""}.`);
 }
 
-/** Checks a relay reply (version, ok flag) and returns it; both transports share these checks. */
-function checkRelayReply(machine: string, stdout: string, code: number): string {
+const UNKNOWN_OUTCOME = "The message may or may not have arrived; check before sending it again.";
+
+/** Why a relay that printed no JSON failed, from its exit and stderr. */
+function relayOutputError(machine: SavedMachine, remoteCommand: string, result: CommandResult, timeoutMs: number): Error {
+  const detail = result.stderr.replace(/\s+/g, " ").trim().slice(0, 500).replace(/\.$/, "");
+  if (result.timedOut) {
+    return new Error(`SSH relay to "${machine.label}" timed out after ${timeoutMs / 1000} s${detail ? ` (${detail})` : ""}. ${UNKNOWN_OUTCOME}`);
+  }
+  // ssh exits 255 for its own errors: connection, authentication, host key.
+  if (result.code === 255) {
+    return new Error(`ssh to "${machine.label}" failed: ${detail || "exit 255"}. Check that \`ssh ${machine.target}\` connects without a password or host-key prompt. If the connection dropped after the relay started, the message may still have arrived.`);
+  }
+  // POSIX shells exit 127 when the command, or the `node` its shebang names, is not on PATH.
+  if (result.code === 127) {
+    return new Error(`\`${remoteCommand}\` could not run on "${machine.label}" over non-interactive SSH${detail ? ` (${detail})` : ""}. Check that pi-intercom 0.15 or later is installed there, that crossMachine.remoteCommand is an absolute path, and that \`node\` is on SSH's PATH. No message was sent.`);
+  }
+  return relaySupportError(machine.label, detail ? `exit ${result.code}: ${detail}` : undefined);
+}
+
+/** Checks a relay reply (version, ok flag) and returns it; both transports share these checks. `noJson` names why a reply is not JSON. */
+function checkRelayReply(machine: string, stdout: string, code: number, noJson: () => Error = () => relaySupportError(machine)): string {
   let response: unknown;
   try {
     response = JSON.parse(stdout);
   } catch {
-    throw relaySupportError(machine);
+    throw noJson();
   }
   if (!isRecord(response) || typeof response.ok !== "boolean" || ("version" in response && response.version !== 1)) {
     throw relaySupportError(machine);
@@ -186,6 +209,9 @@ export async function sendCrossMachine(
     transport,
     hcBin: deps.hcBin ?? process.env.HC_BIN ?? "hc",
     ...(deps.discoveryTimeoutMs === undefined ? {} : { discoveryTimeoutMs: deps.discoveryTimeoutMs }),
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Remote discovery for "${target}" failed before relay: ${detail.replace(/\.$/, "")}. No message was sent.`, { cause: error });
   });
   const envelope: CrossMachineEnvelope = { version: 1, target: match.agent.sessionId ?? match.agent.name, text, origin, trust: "ssh-asserted" };
   const envelopeJson = `${JSON.stringify(envelope)}\n`;
@@ -193,11 +219,19 @@ export async function sendCrossMachine(
     // hc rides on SSH, so the origin is as SSH-asserted as on the herdr transport and an upstream receiver accepts it.
     return { ...match, stdout: await deliverViaHc(match.machine.label, envelopeJson, deps, run) };
   }
-  const delivered = await run(
-    "ssh",
-    [...(match.viaSsh ? DIRECT_SSH_OPTIONS : []), match.machine.target, `${remoteCommand} relay --envelope-stdin --json`],
-    envelopeJson,
-    deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS,
-  );
-  return { ...match, stdout: checkRelayReply(match.machine.label, delivered.stdout, delivered.code) };
+  const timeoutMs = deps.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS;
+  let delivered: CommandResult;
+  try {
+    delivered = await run(
+      "ssh",
+      [...DIRECT_SSH_OPTIONS, match.machine.target, `${remoteCommand} relay --envelope-stdin --json`],
+      envelopeJson,
+      timeoutMs,
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`SSH relay to "${match.machine.label}" failed: ${detail.replace(/\.$/, "")}. ${UNKNOWN_OUTCOME}`, { cause: error });
+  }
+  const stdout = checkRelayReply(match.machine.label, delivered.stdout, delivered.code, () => relayOutputError(match.machine, remoteCommand, delivered, timeoutMs));
+  return { ...match, stdout };
 }

@@ -3,15 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-  currentHerdrHost,
-  openHerdrAppPane,
-  openHerdrTuiPane,
-  resolveTargetInCwd,
-  waitForProjectSession,
-  type HerdrClient,
-  type HerdrResult,
-} from "./project-agent.ts";
+import { resolveTargetInCwd, waitForProjectSession } from "./project-agent.ts";
+import { openHerdrAppPane, openHerdrTuiPane } from "./hosts/herdr/panes.ts";
+import { currentHost } from "./hosts/index.ts";
+import type { HerdrClient, HerdrResult } from "./hosts/herdr/client.ts";
 import type { SessionInfo } from "./types.ts";
 
 function session(id: string, name: string | undefined, cwd: string): SessionInfo {
@@ -88,20 +83,20 @@ test("openHerdrTuiPane opens a Herdr pane and runs pi in the project", async () 
   };
 
   try {
-    const launched = await openHerdrTuiPane({ cwd: project, focus: false, client });
+    const launched = await openHerdrTuiPane({ projectRoot: project, command: "pi", focus: false, client });
 
-    assert.equal(launched.paneId, "pane-1");
-    assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
+    assert.equal(launched, "pane-1");
+    assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", project]);
     assert.deepEqual(calls[2], ["pane", "run", "pane-1", "pi"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("currentHerdrHost tells the Herdr TUI from the Herdr app, TUI first", () => {
-  assert.deepEqual(currentHerdrHost({ HERDR_PANE_ID: "p1", HC_TERMINAL_ID: "t3" }), { kind: "tui", paneId: "p1" });
-  assert.deepEqual(currentHerdrHost({ HC_TERMINAL_ID: "t3" }), { kind: "app", terminalId: "t3" });
-  assert.equal(currentHerdrHost({}), undefined);
+test("currentHost tells the Herdr TUI from the Herdr app, TUI first", () => {
+  assert.deepEqual(currentHost({ HERDR_PANE_ID: "p1", HC_TERMINAL_ID: "t3" }, {})?.pane, { kind: "herdr-tui", id: "p1" });
+  assert.deepEqual(currentHost({ HC_TERMINAL_ID: "t3" }, {}), { pane: { kind: "herdr-app", id: "t3" } });
+  assert.equal(currentHost({}, {}), undefined);
 });
 
 function recordingClient(reply: (args: string[]) => HerdrResult<unknown>): HerdrClient & { calls: string[][] } {
@@ -120,17 +115,17 @@ test("openHerdrAppPane starts pi beside the caller's terminal and focuses it", a
     : { ok: true, data: {} });
 
   try {
-    const launched = await openHerdrAppPane({ cwd: root, terminalId: "t3", hc, app });
+    const launched = await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", hc, app });
 
-    assert.equal(launched.paneId, "t9");
+    assert.equal(launched, "t9");
     assert.deepEqual(hc.calls, [
       ["get", "t3", "--json"],
-      ["run", "--bg", "--json", "--no-parent", "--keep", "--cwd", launched.projectRoot, "--label", "herdr.space=sp1", "--label", "herdr.tab=tb1", "--", "/usr/bin/env", `PATH=${process.env.PATH}`, "pi"],
+      ["run", "--bg", "--json", "--no-parent", "--keep", "--cwd", root, "--label", "herdr.space=sp1", "--label", "herdr.tab=tb1", "--", "/usr/bin/env", `PATH=${process.env.PATH}`, "pi"],
     ]);
     assert.deepEqual(app.calls, [["do", "pane.focus", "--terminal", "t9"], ["do", "pane.focus", "--terminal", "t9"]]);
 
     app.calls.length = 0;
-    await openHerdrAppPane({ cwd: root, terminalId: "t3", focus: false, hc, app });
+    await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", focus: false, hc, app });
     assert.deepEqual(app.calls, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -160,11 +155,24 @@ function placementClients(spaces: Array<{ id: string; folder: string; cwd: strin
   return { hc, app, run };
 }
 
+test("placement tab opens a new tab in the caller's space", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-intercom-placement-"));
+  const { hc, app, run } = placementClients([{ id: "sp-caller", folder: root, cwd: root }]);
+  try {
+    await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", placement: "tab", focus: false, hc, app });
+    assert.ok(run()!.includes("herdr.space=sp-caller"));
+    assert.ok(!run()!.some((arg) => arg.startsWith("herdr.tab=")));
+    assert.deepEqual(app.calls, [], "tab needs no space lookup");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("placement space keeps the pane beside the caller when its space is in this folder", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-placement-"));
   const { hc, app, run } = placementClients([{ id: "sp-caller", folder: "/made-elsewhere", cwd: root }]);
   try {
-    await openHerdrAppPane({ cwd: root, terminalId: "t3", placement: "space", focus: false, hc, app });
+    await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", placement: "space", focus: false, hc, app });
     assert.ok(run()!.includes("herdr.tab=tb-caller"));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -181,7 +189,7 @@ test("placement space opens a tab in the local space whose first terminal is in 
     { id: "sp-project", folder: "/home", cwd: root },
   ]);
   try {
-    await openHerdrAppPane({ cwd: root, terminalId: "t3", placement: "space", focus: false, hc, app });
+    await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", placement: "space", focus: false, hc, app });
     assert.ok(run()!.includes("herdr.space=sp-project"));
     assert.ok(!run()!.some((arg) => arg.startsWith("herdr.tab=")));
     assert.ok(!hc.calls.some((args) => args[1] === "t-sp-remote"), "remote spaces are not inspected");
@@ -194,12 +202,12 @@ test("placement space creates a space named after the folder when no space is in
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-placement-"));
   const { hc, app, run } = placementClients([{ id: "sp-caller", folder: root, cwd: "/elsewhere" }]);
   try {
-    const launched = await openHerdrAppPane({ cwd: root, terminalId: "t3", placement: "space", hc, app });
-    assert.equal(launched.paneId, "t5");
+    const launched = await openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", placement: "space", hc, app });
+    assert.equal(launched, "t5");
     assert.equal(run(), undefined);
     const spaceNew = app.calls[1]!;
     assert.deepEqual(spaceNew.slice(0, 2), ["do", "space.new"]);
-    assert.deepEqual(JSON.parse(spaceNew[2]!), { name: basename(launched.projectRoot), folder: launched.projectRoot, argv: ["/usr/bin/env", `PATH=${process.env.PATH}`, "pi"] });
+    assert.deepEqual(JSON.parse(spaceNew[2]!), { name: basename(root), folder: root, argv: ["/usr/bin/env", `PATH=${process.env.PATH}`, "pi"] });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -209,7 +217,7 @@ test("openHerdrAppPane refuses a caller terminal the window does not show", asyn
   const root = mkdtempSync(join(tmpdir(), "pi-intercom-app-pane-"));
   const hc = recordingClient(() => ({ ok: true, data: { labels: {} } }));
   try {
-    await assert.rejects(openHerdrAppPane({ cwd: root, terminalId: "t3", hc }), /not shown in the Herdr window/);
+    await assert.rejects(openHerdrAppPane({ projectRoot: root, command: "pi", terminalId: "t3", hc }), /not shown in the Herdr window/);
     assert.equal(hc.calls.length, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });

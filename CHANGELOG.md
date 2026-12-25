@@ -12,6 +12,36 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 - The broker no longer exits when it logs a socket error after the Pi session that started it has closed.
 - In the Herdr desktop app, `list` shows a helper session at its parent's space, tab and pane instead of `pane_missing`.
 
+## [0.20.0] - 2026-12-21
+
+### Highlights
+- pi-intercom now works in Rex as well as Herdr: open a project beside you, hand over to it, and see where every peer runs.
+- Choose where a new project session opens: beside you, in a new tab or window, or in its own space.
+- Messages sent to a busy session are no longer lost when you press Escape.
+- The broker is much harder to knock over: no more crashes, phantom second brokers, or sessions stuck out of sight on a dead one.
+- Sends to other machines fail fast with a clear reason instead of hanging or saying "needs upgrading".
+
+### Added
+- pi-intercom works in [Rex](https://www.superlogical.com/rex/), the terminal multiplexer, as well as in Herdr. From a Pi session in a Rex terminal, sending to a project folder with no session running (`openProjectPaneIfMissing`) or `/handover ./other-project` opens a new terminal beside yours in the same Rex session, starts Pi there and delivers the message. `list` shows which Rex session, window and terminal each peer runs in, keeps up when you move a terminal, and its `workspaceId` and `tabId` filters take a Rex session or window ID. Thanks to [@maxrodrigo](https://github.com/maxrodrigo) for #234.
+- `projectPlacement` in `config.json` sets where pi-intercom starts Pi for a project folder that has no session yet: `"pane"` beside your terminal (the default), `"tab"` in a new tab (Herdr app) or window (Rex), or `"space"` in its own Herdr space or Rex session (Rex shows a new session once you switch to it). The Herdr TUI, and Pi outside Herdr and Rex, can only open `"pane"`; another value fails with a message saying so. `herdr.projectPlacement` keeps working in the Herdr app when `projectPlacement` is unset. Thanks to [@maxrodrigo](https://github.com/maxrodrigo) for #234.
+- `noWakeDelayMs` in `config.json`: a `noWake` message that an idle session took quietly starts a turn after that many milliseconds if nothing has read it by then. Messages that arrive in the meantime share one wake, and `inboundTrigger` still applies. Leave it unset to keep the current behavior. Thanks to [@jaedync](https://github.com/jaedync) for issue #232 and #233.
+
+### Changed
+- In the Herdr desktop app, `list` calls that run at the same time share one `herdr-app ls`, so many sessions listing at once stay fast. A later `list` still reads fresh, so a moved pane shows up right away. Thanks to [@jgautheron](https://github.com/jgautheron) for #228.
+- The `intercom` tool's description now names both Herdr and Rex, so each model's cached prompt is rebuilt once after you update.
+
+### Fixed
+- A message that reached a busy session was lost if you pressed Escape or Alt+Up, or moved in the session tree, before the next turn. On Pi 0.87 and later, the message now waits outside Pi's steering queue and lands in the transcript at the next turn boundary or when the run ends, also after Escape; a run that would end first takes one more turn to read it. Escape still doesn't start a turn. Older Pi works as before. Thanks to [@jaedync](https://github.com/jaedync) for issue #231 and #233.
+- The broker no longer crashes when it logs an error after the Pi session that started it has closed. That crash disconnected every session until a new broker started. Thanks to [@albertgwo](https://github.com/albertgwo) for #229.
+- On a busy machine, a broker that took more than a second to answer was treated as gone, and the session failed with "Intercom broker exited before startup with code 1" for a broker that was still running. pi-intercom now gives a running broker 3 seconds and never starts a second one over it. A connection that fails from a tool call, `/intercom` or `/handover` now keeps retrying in the background instead of leaving the session offline until its next intercom call. Thanks to [@jgautheron](https://github.com/jgautheron) for #228.
+- When a second broker took over, sessions left on the first one stayed connected but invisible to every other session and to `pi-intercom list` until you reloaded each one. The old broker now notices within about 5 seconds, closes its sessions and exits, so they reconnect to the live one. A stopping broker also no longer deletes the files of the broker that replaced it. Thanks to [@albertgwo](https://github.com/albertgwo) for #229.
+- A send by session name, `list`, and the connection heartbeat no longer time out when Pi was busy past the deadline (for example during a long tool) but the broker's answer had already arrived. Thanks to [@jgautheron](https://github.com/jgautheron) for #228.
+- A session refused because another running session holds its intercom ID now retries quietly and rejoins on its own once that ID is free, instead of staying offline until `/reload`. It still warns once. Thanks to [@rgaricano](https://github.com/rgaricano) for issue #225 and #226.
+- With more than one named Herdr session on a machine, `list` showed `pane_missing` for every peer outside the Herdr session that started the broker, and the `workspaceId` and `tabId` filters couldn't find them. Each peer's location is now read from its own Herdr session. Thanks to [@avpnusr](https://github.com/avpnusr) for issue #230.
+- A `name@machine` send to a machine found through Herdr could hang for 15 seconds when ssh wanted a password or a host-key answer, with the prompt fighting Pi's screen. It now fails at once, like every other pi-intercom ssh call. Thanks to [@fank](https://github.com/fank) for #248.
+- A `name@machine` send whose ssh relay failed said the remote pi-intercom "needs upgrading" for almost any failure. It now says what went wrong: ssh couldn't connect or log in (with ssh's own message), `pi-intercom` or `node` couldn't run over the remote's non-interactive SSH (both with what to check), or the relay timed out. It also says whether the message may still have arrived, so you know when a retry could deliver it twice. Thanks to [@fank](https://github.com/fank) for #249.
+- Finding sessions on other machines could fail after the lookup had actually succeeded, and a send that failed there was reported as possibly delivered. Both are fixed; a failed lookup now says no message was sent. Thanks to [@fank](https://github.com/fank) for #227.
+
 ## [0.19.0] - 2026-11-23
 
 ### Highlights
