@@ -103,14 +103,14 @@ intercom({ action: "list-cwd" })
 intercom({ action: "send", to: "research", message: "Check if UserService.validate() handles null" })
 // → Message sent to research
 
-// Send to a visible peer session in another codebase, opening a Herdr project pane if needed
+// Send to a visible peer session in another codebase, opening a Herdr or Rex project pane if needed
 intercom({
   action: "send",
   cwd: "/Users/me/projects/billing",
   openProjectPaneIfMissing: true,
   message: "Let's discuss the billing retry design in this repo."
 })
-// → Opened Herdr project pane pane-... for /Users/me/projects/billing and sent message to subagent-chat-...
+// → Opened project pane pane-... for /Users/me/projects/billing and sent message to subagent-chat-...
 
 // Check connection status
 intercom({ action: "status" })
@@ -143,9 +143,9 @@ Found the issue — UserService.validate() doesn't check for null input.
 See auth.ts:142-156.
 ```
 
-The reply hint (enabled by default) points to `intercom({ action: "reply", ... })`, so recipients do not need raw sender or `replyTo` IDs. Idle recipients get a new turn immediately; by default busy interactive recipients enter Pi's steering queue at the next safe model boundary without aborting the run. With `busyDelivery: "human-first"`, busy interactive peers wait outside Pi's queues: one FIFO peer is steered per turn when no human message is pending. If the run ends first, the idle flush releases one via the normal `inboundTrigger` policy; remaining peers wait for later turns. Sustained human input can delay peers. A busy non-UI session (such as `pi --print`) answers an `ask` with a canned "cannot respond" reply and refuses any other message, which the sender sees as not delivered. Attachment content is included in the agent-visible body, and messages are rendered inline and stored in Pi session history. A `file` attachment whose `name` is an absolute path is fingerprinted when sent; if a receiver on the same machine finds that file changed or gone, the attachment header says so.
+The reply hint (enabled by default) points to `intercom({ action: "reply", ... })`, so recipients do not need raw sender or `replyTo` IDs. Idle recipients get a new turn immediately; by default busy interactive recipients get the message at the next safe model boundary without aborting the run. On Pi 0.87 and later the message waits outside Pi's steering queue, so Escape, Alt+Up or moving in the session tree, which clear that queue, do not drop it, and a run that would end first takes one more turn to read it. With `busyDelivery: "human-first"`, busy interactive peers wait outside Pi's queues: one FIFO peer is steered per turn when no human message is pending. If the run ends first, the idle flush releases one via the normal `inboundTrigger` policy; remaining peers wait for later turns. Sustained human input can delay peers. A busy non-UI session (such as `pi --print`) answers an `ask` with a canned "cannot respond" reply and refuses any other message, which the sender sees as not delivered. Attachment content is included in the agent-visible body, and messages are rendered inline and stored in Pi session history. A `file` attachment whose `name` is an absolute path is fingerprinted when sent; if a receiver on the same machine finds that file changed or gone, the attachment header says so.
 
-A sender can mark a `send` as information only with `noWake: true` (`--no-wake` in the CLI). An idle recipient then gets the message in its transcript without starting a turn, and the model reads it with the recipient's next turn. Busy recipients get it the same way as any other message. Asks and replies, including a `send` that answers a pending ask, always wake the recipient, and `inboundTrigger: "replies"` or `"never"` still applies as configured.
+A sender can mark a `send` as information only with `noWake: true` (`--no-wake` in the CLI). An idle recipient then gets the message in its transcript without starting a turn, and the model reads it with the recipient's next turn. A recipient's `noWakeDelayMs` setting (see Configuration) gives such a message a late wake. Busy recipients get it the same way as any other message. Asks and replies, including a `send` that answers a pending ask, always wake the recipient, and `inboundTrigger: "replies"` or `"never"` still applies as configured.
 
 In fullscreen mode, a plain left-click anywhere on an intercom message expands or collapses just that message; click again to undo. Only the display changes, not the message content, what the model sees, or session history. Dragging to select text, clicking links, wheel scrolling, and double- or triple-click word and line selection keep working and do not toggle the message, though the first click of a rapid double-click can. Regular mode leaves mouse input to the terminal.
 
@@ -292,9 +292,9 @@ When you move work from one session to another, for example from a session in `p
 /handover ~/dev/pi-mcp-adapter port the schema fix to the adapter
 ```
 
-`/handover` on its own opens a picker. It lists the other sessions on this machine, most recently active first, with their directory, model, status, and context use; context at 80% or more is highlighted. Your own session and subagent child sessions are hidden. "+ New session in a project path…" asks for a directory and opens a Herdr project pane there. "Fetch sessions from other machines" lists the Pi sessions on your enabled saved Herdr machines; it only runs when you choose it, because each machine is reached over SSH and can take a few seconds. Each machine shows its sessions or the reason it could not be reached. Type the optional next task in the field at the bottom (Tab moves between the list and the field), and press Enter to generate the handover. Pressing **h** on a session in the Alt+M list opens the same picker with that session selected.
+`/handover` on its own opens a picker. It lists the other sessions on this machine, most recently active first, with their directory, model, status, and context use; context at 80% or more is highlighted. Your own session and subagent child sessions are hidden. "+ New session in a project path…" asks for a directory and opens a Herdr or Rex project pane there. "Fetch sessions from other machines" lists the Pi sessions on your enabled saved Herdr machines; it only runs when you choose it, because each machine is reached over SSH and can take a few seconds. Each machine shows its sessions or the reason it could not be reached. Type the optional next task in the field at the bottom (Tab moves between the list and the field), and press Enter to generate the handover. Pressing **h** on a session in the Alt+M list opens the same picker with that session selected.
 
-The first argument is the target: a session name, ID, ID prefix, or `name@machine`. A target starting with `/`, `./`, `../`, or `~/` is a project path; if no session is running there, pi-intercom opens a Herdr project pane and starts Pi in it. The rest of the line is the next task and is optional. The command generates the handover, opens it in an editor for you to review and change, and sends it when you save.
+The first argument is the target: a session name, ID, ID prefix, or `name@machine`. A target starting with `/`, `./`, `../`, or `~/` is a project path; if no session is running there, pi-intercom opens a Herdr or Rex project pane and starts Pi in it. The rest of the line is the next task and is optional. The command generates the handover, opens it in an editor for you to review and change, and sends it when you save.
 
 Agents can do the same without the review step:
 
@@ -420,11 +420,13 @@ The supervisor can reply with plain JSON or a fenced `json` block. If the reply 
 | `supersedes` | string | Optional previous message ID that this send/ask explicitly replaces |
 | `retryOf` | string | Optional previous message ID that this send/ask explicitly retries |
 | `cwd` | string | Working directory filter for `list-cwd`. For send/ask, scopes target lookup to that directory; without `to`, selects the sole live peer there. |
-| `openProjectPaneIfMissing` | boolean | For `send`/`ask` with `cwd`, open a visible Herdr project pane and launch Pi when no matching live session exists |
-| `focus` | boolean | For `openProjectPaneIfMissing`, focus the new Herdr pane. Defaults to true |
-| `workspaceId`, `tabId` | string | For `list`, show only peers whose current Herdr workspace or tab has this exact ID (the bracketed IDs `list` shows). Sessions with no current Herdr location are left out. |
+| `openProjectPaneIfMissing` | boolean | For `send`/`ask` with `cwd`, open a visible Herdr or Rex project pane and launch Pi when no matching live session exists |
+| `focus` | boolean | For `openProjectPaneIfMissing`, focus the new pane. Defaults to true |
+| `workspaceId`, `tabId` | string | For `list`, show only peers whose current workspace or tab (a Herdr workspace or tab, a Rex session or window) has this exact ID (the bracketed IDs `list` shows). Sessions with no current location are left out. |
 
-**Herdr TUI and Herdr app.** Project panes work under both. Under the Herdr TUI (`HERDR_PANE_ID` set; needs `herdr` 0.7.5+ on `PATH` or `HERDR_BIN`), pi-intercom splits the current pane to the right and runs Pi in it. Under the Herdr desktop app (`HC_TERMINAL_ID` set by herdr-core; needs `hc` and `herdr-app` on `PATH`), it starts Pi with `hc run --bg --keep --no-parent`, labeled with the caller's `herdr.space` and `herdr.tab` so the window shows it beside the caller, then focuses it with `herdr-app do pane.focus` unless `focus` is false. Set `herdr.projectPlacement` to `"space"` to open other folders in their own space instead (see Configuration). When a TUI runs inside an app terminal, the TUI wins. `PI_INTERCOM_PI_BIN` (or `PI_BIN`) overrides the `pi` command in both.
+**Herdr TUI and Herdr app.** Project panes work under both. Under the Herdr TUI (`HERDR_PANE_ID` set; needs `herdr` 0.7.5+ on `PATH` or `HERDR_BIN`), pi-intercom splits the current pane to the right and runs Pi in it. Under the Herdr desktop app (`HC_TERMINAL_ID` set by herdr-core; needs `hc` and `herdr-app` on `PATH`), it starts Pi with `hc run --bg --keep --no-parent`, labeled with the caller's `herdr.space` and `herdr.tab` so the window shows it beside the caller, then focuses it with `herdr-app do pane.focus` unless `focus` is false. In the app, `projectPlacement` (see Configuration) can open it in a new tab or space instead. When a TUI runs inside an app terminal, the TUI wins. `PI_INTERCOM_PI_BIN` (or `PI_BIN`) overrides the `pi` command in both.
+
+**Rex.** Project panes and locations also work in [Rex](https://www.superlogical.com/rex/) (`REX_BLOCK` set in every Rex terminal; needs `rex` on `PATH` or `REX_BIN`). pi-intercom splits the caller's block to the right in the caller's Rex session, then types Pi into the new shell, so a shell stays when Pi exits; `projectPlacement` (see Configuration) can open it in a new window or Rex session instead. `list` reads a Rex peer's session, window and block live, with one `rex session inspect` per Rex session. pi-intercom never starts a Rex server. When a Rex block runs inside a Herdr pane, or the reverse, Herdr wins.
 
 ### contact_supervisor
 
@@ -444,9 +446,9 @@ Only registered in sessions where `pi-subagents` supplied the required child bri
 
 ### intercom actions
 
-**`list`** — Returns the current session plus other active intercom-connected sessions with name, short ID, working directory, model, live status, and explicit Herdr location. For Herdr-hosted sessions, the broker joins the process's stable Pi session identity against one fresh `herdr api snapshot` per list request and returns readable workspace/tab labels together with their opaque IDs and the diagnostic pane ID. Sessions in a Herdr app terminal register their herdr-core terminal address (`herdrTerminalId`) instead; the broker resolves them against one `herdr-app ls` per list request, reporting the space as the workspace and the window's pane ID, or `unavailable` when the window is closed or does not show the terminal. A helper session shown under its parent's terminal is reported at the parent's location, so its `herdrLocation.paneId` is the parent's pane. Workspace and tab are not registration-time values and are not cached, so moving a pane is reflected by the next list. `herdrLocation.status` is `current`, `not_hosted`, or `unavailable`; unavailable results include a reason such as `pane_missing` or `herdr_unavailable` rather than inviting inference from cwd or session name. A Herdr command failure does not prevent the rest of the roster from being returned. When no connected session advertises Herdr hosting, `list` does not invoke Herdr and preserves the ordinary roster shape and rendering without location lines. `herdrPaneId` is the launch alias and may be stale after a move; consumers needing the current diagnostic pane ID must use `herdrLocation.paneId`. Pane IDs are diagnostic metadata, not intercom addressing handles. Status is derived automatically from Pi lifecycle events: `idle`, `thinking`, or `tool:<name>`.
+**`list`** — Returns the current session plus other active intercom-connected sessions with name, short ID, working directory, model, live status, and its Herdr or Rex location. For Herdr-hosted sessions, the broker joins the process's stable Pi session identity against one fresh `herdr api snapshot` per list request and Herdr session (each session registers its `HERDR_SOCKET_PATH`, so peers in different named Herdr sessions all resolve) and returns readable workspace/tab labels together with their opaque IDs and the diagnostic pane ID. Sessions in a Herdr app terminal register their herdr-core terminal address instead; the broker resolves them against one `herdr-app ls` per list request, reporting the space as the workspace and the window's pane ID, or `unavailable` when the window is closed or does not show the terminal. A helper session shown under its parent's terminal is reported at the parent's location, so its `hostLocation.paneId` is the parent's pane. Workspace and tab are not registration-time values and are not cached, so moving a pane is reflected by the next list. A hosted session's `hostLocation` has its pane `kind` and `status` `current` or `unavailable`; unavailable results include a reason such as `pane_missing`, `herdr_unavailable`, or `rex_unavailable` rather than inviting inference from cwd or session name. A host command failure does not prevent the rest of the roster from being returned. When no connected session is hosted, `list` runs no host command and preserves the ordinary roster shape and rendering without location lines. `herdrPaneId`, `herdrTerminalId`, and `herdrLocation` are the older Herdr-only fields, still sent for older clients; `herdrPaneId` is the launch alias and may be stale after a move, so read the current pane ID from `hostLocation.paneId`. Pane IDs are diagnostic metadata, not intercom addressing handles. Status is derived automatically from Pi lifecycle events: `idle`, `thinking`, or `tool:<name>`.
 
-**`send`** — Sends a message to the specified session and returns immediately after delivery. If the destination has exactly one pending inbound ask, `send` infers the message is its answer and returns `Reply sent to <target> (inferred from pending ask)`. During a turn triggered by an inbound ask, a non-reply `send` to a different target is rejected so a guessed parent/root CWD cannot receive an accidental reply. Zero or multiple pending-ask matches remain unthreaded sends outside the active ask turn. Set `confirmSend: true` to confirm ordinary and inferred sends. A caller-supplied `replyTo` skips confirmation. `to` alone resolves globally across all live sessions. `cwd` alone targets the sole live peer in that directory. `to` plus `cwd` requires that peer to be in the directory. With `openProjectPaneIfMissing: true`, pi-intercom opens a visible Herdr project pane, starts Pi there, waits for that session to register, then delivers the message through normal intercom routing.
+**`send`** — Sends a message to the specified session and returns immediately after delivery. If the destination has exactly one pending inbound ask, `send` infers the message is its answer and returns `Reply sent to <target> (inferred from pending ask)`. During a turn triggered by an inbound ask, a non-reply `send` to a different target is rejected so a guessed parent/root CWD cannot receive an accidental reply. Zero or multiple pending-ask matches remain unthreaded sends outside the active ask turn. Set `confirmSend: true` to confirm ordinary and inferred sends. A caller-supplied `replyTo` skips confirmation. `to` alone resolves globally across all live sessions. `cwd` alone targets the sole live peer in that directory. `to` plus `cwd` requires that peer to be in the directory. With `openProjectPaneIfMissing: true`, pi-intercom opens a visible Herdr or Rex project pane, starts Pi there, waits for that session to register, then delivers the message through normal intercom routing.
 
 **`ask`** — Requires a currently connected recipient, sends a message, and waits for the recipient to reply (10-minute timeout by default; configurable with `PI_INTERCOM_ASK_TIMEOUT_MS`). A disconnected target fails immediately rather than queueing a blocking request. The reply is returned as the tool result. No confirmation dialog. Only one pending `ask` is allowed per session at a time. Use this when the agent needs the answer to continue working. The same `to`, `cwd`, and `openProjectPaneIfMissing` targeting rules apply.
 
@@ -498,17 +500,20 @@ Create `~/.pi/agent/intercom/config.json`:
 | `brokerArgs` | `["--no-install", "tsx"]` | Advanced trusted arguments passed to custom `brokerCommand` before the broker script path |
 | `confirmSend` | false | Show a confirmation dialog before ordinary or inferred sends from an interactive session with UI; caller-supplied `replyTo` skips it |
 | `inboundTrigger` | `"always"` | Auto-trigger policy for inbound broker messages: `"always"`, `"replies"`, or `"never"`. Local in-process subagent relay events still trigger the addressed session. |
+| `noWakeDelayMs` | unset | Milliseconds an idle session waits before a `noWake` message starts a turn anyway, unless a turn has read it by then. Unset: a `noWake` message never starts a turn. Messages that arrive while it waits share one wake. `inboundTrigger` still applies: a message that would not start a turn without `noWake` gets no late wake |
 | `busyDelivery` | `"steer"` | `"steer"` promptly steers peers into active interactive runs. Opt into `"human-first"` to hold peers until a turn boundary with no pending human input; one held peer is released per turn. Busy non-UI sessions ignore it. |
 | `enabled` | true | Enable/disable intercom entirely |
 | `replyHint` | true | Include reply instruction in incoming messages |
 | `toolExposure` | `"direct"` | `"direct"` declares the `intercom` tool to the model, as it always has. `"deferred"` registers it without declaring it, which saves the tool description (about 4.2 KB) and its skill line on every request; reach it from codemode scripts as `tools.intercom({...})` instead. Incoming messages and commands are unaffected |
+| `stableId` | unset | Pins the intercom session ID across full process relaunches, like `PI_INTERCOM_STABLE_ID`; one live process holds an ID at a time |
 | `status` | — | Optional custom status suffix shown after the automatic lifecycle status, for example `thinking · researching` |
 | `crossMachine.machineName` | lowercased short hostname | Name peers use for this host in their Herdr saved-machine lists |
 | `crossMachine.remoteCommand` | `"pi-intercom"` | Command invoked through non-interactive SSH on remote machines (`herdr` transport only) |
 | `crossMachine.transport` | `"herdr"` | `"herdr"` uses Herdr saved machines over SSH; `"hc"` uses herdr-core's `hc` CLI, see [Cross-machine over hc](#cross-machine-over-hc) |
 | `crossMachine.hcBin` | `"hc"` | The `hc` executable (`hc` transport). The `HC_BIN` environment variable overrides it |
 | `crossMachine.remoteArgv` | `["pi-intercom"]` | Program and leading arguments run on the remote machine (`hc` transport): 1 to 8 words, each limited to letters, digits, and `. _ : / \ space -`; the first word may not start with `-` after leading spaces |
-| `herdr.projectPlacement` | `"pane"` | Herdr app only. `"pane"` opens project panes beside the caller. `"space"` opens a new tab in a local space already in the target folder (beside the caller if that is the caller's space), or creates a space named after the folder; a new space always takes focus |
+| `projectPlacement` | unset | Where a project pane opens. `"pane"` beside the caller. `"tab"` in a new tab of the caller's space (Herdr app) or a new window of the caller's session (Rex). `"space"` in the Herdr app opens a new tab in a local space already in the target folder (beside the caller if that is the caller's space) or creates a space named after the folder, which always takes focus; in Rex it creates a session named after the folder, which Rex shows only when you switch to that session. The Herdr TUI and Pi outside any multiplexer only open `"pane"`, so another value fails there with a message saying so. Unset: `"pane"`, or `herdr.projectPlacement` in the Herdr app |
+| `herdr.projectPlacement` | `"pane"` | The older Herdr-app-only setting (`"pane"` or `"space"`), used there when `projectPlacement` is unset |
 
 If `config.json` cannot be parsed or contains an invalid value, pi-intercom logs the error and fails closed for inbound broker auto-triggering by using `inboundTrigger: "never"` until the config is fixed.
 Obsolete `toolVisibility` values are ignored; the generic `intercom` tool remains stable in the active tool set for prompt-cache friendliness by default. `toolExposure: "deferred"` opts into the opposite trade: the tool is registered but never declared, so it costs no prompt space and is called from codemode scripts instead. That choice is made once at registration, so the tool set still never changes during a session.
@@ -646,7 +651,7 @@ For native cross-machine `send`, address the session as `reviewer@workstation` (
 
 The relay carries structured SSH-asserted origin metadata. Incoming headers render `From worker@laptop · unverified cross-machine` and provide a new-message `send` hint to that address. This identity is not cryptographically verified: anyone with SSH access that can invoke the relay can claim it. Cross-machine `ask`, `replyTo`, attachments, supersede, retry, `noWake`, cwd/project-pane routing, and lifecycle actions are not supported in v1.
 
-Discovery and delivery are bounded by five-second and fifteen-second timeouts respectively. Remote hosts must provide a compatible `pi-intercom relay` command. Non-interactive SSH often has a minimal `PATH`; set the trusted global `crossMachine.remoteCommand` to an absolute command when needed. Unknown relay versions and non-JSON responses produce an upgrade error.
+Discovery and delivery are bounded by five-second and fifteen-second timeouts respectively. Remote hosts must provide a compatible `pi-intercom relay` command. Non-interactive SSH often has a minimal `PATH`; set the trusted global `crossMachine.remoteCommand` to an absolute command when needed. Unknown relay versions produce an upgrade error; ssh, PATH and timeout failures say what went wrong and whether the message may have arrived.
 
 ### Cross-machine over hc
 
@@ -710,7 +715,7 @@ Messages use length-prefixed JSON over a local socket/pipe transport (4-byte len
 
 Session IDs are the trusted addressing key within one broker routing scope. Duplicate names remain allowed for same-user workflows, but sends to ambiguous names fail and users should target the stable session ID shown by `list`/`status` in trust-sensitive flows. Mail queued for a disconnected session is redelivered to a session that reconnects under the same session ID, or to a session that matches both its explicit name and its directory, so a same-named session in a different project never inherits another project's queued messages. Runtime-only `subagent-chat-...` aliases are excluded from name-based mailbox reconnection, and a disconnected mailbox is never remapped to the sender. Set `PI_INTERCOM_STABLE_ID` or `stableId` in `config.json` to pin a session's intercom ID across full process relaunches.
 
-One live process holds a session ID at a time, within one `PI_INTERCOM_SCOPE_ID` boundary. When a different live process registers an ID that is already held, the broker refuses it with `E_SESSION_HELD` and the first holder keeps the ID and its mail. The refused session stays off the roster, stops reconnecting, shows a warning naming the holder's process and directory, and records an `intercom_session_held` session entry so headless runs keep the reason too. Close the other session and run `/reload` to try again. If the holder's process has exited, or the same process reconnects, the ID is handed over at once. `config.json` is machine-global, so a fixed `stableId` there lets only one session on the machine use intercom at a time; pin several sessions with a separate `PI_INTERCOM_STABLE_ID` each.
+One live process holds a session ID at a time, within one `PI_INTERCOM_SCOPE_ID` boundary. When a different live process registers an ID that is already held, the broker refuses it with `E_SESSION_HELD` and the first holder keeps the ID and its mail. The refused session stays off the roster, shows one warning naming the holder's process and directory, and records an `intercom_session_held` session entry so headless runs keep the reason too. It keeps retrying on the normal reconnect backoff (up to every 30 seconds) and rejoins on its own once the other session closes or the broker restarts. If the holder's process has exited, or the same process reconnects, the ID is handed over at once. `config.json` is machine-global, so a fixed `stableId` there lets only one session on the machine use intercom at a time; pin several sessions with a separate `PI_INTERCOM_STABLE_ID` each.
 
 The broker owns local trust metadata such as `trustedLocal`; `peerUid` is reserved for runtimes that can expose real peer credentials and is left unset otherwise. Client-supplied cwd/model/pid/status are display metadata, not authentication; the broker only uses pid to tell whether a session ID's holder is still running.
 
@@ -722,8 +727,6 @@ Runtime files live at `~/.pi/agent/intercom/` by default, or `$PI_CODING_AGENT_D
 - `broker.spawn.lock` — Auto-spawn lock file
 - `broker.port.json` — Dynamic localhost TCP endpoint, only when Windows TCP transport is explicitly enabled
 - `config.json` — User configuration
-
-Supported `config.json` keys include `stableId` for restart-stable addressing, `status` for a custom status suffix, `inboundTrigger` (`always`, `replies`, or `never`), `busyDelivery` (`steer` or `human-first`), `replyHint`, `confirmSend`, and advanced broker launch overrides.
 
 ## Design Decisions
 
@@ -754,15 +757,16 @@ Use pi-messenger for multi-agent swarms working on a shared task. Use pi-interco
 ├── types.ts              # SessionInfo, Message, protocol types
 ├── config.ts             # Config loading
 ├── handover.ts           # Session handover summary and header
-├── project-agent.ts      # Herdr project-pane launch and cwd target resolution
+├── project-agent.ts      # cwd target resolution and waiting for a project session
+├── hosts/
+│   ├── herdr/            # Herdr client, project-pane launch and location lookup
+│   └── rex/              # Rex runner, project-pane launch and location lookup
 ├── broker/
 │   ├── broker.ts         # Broker process
 │   ├── client.ts         # IntercomClient class
 │   ├── framing.ts        # Length-prefixed JSON protocol
 │   ├── paths.ts          # Platform-specific socket/pipe paths
-│   ├── spawn.ts          # Auto-spawn logic with lock file
-│   ├── spawn.test.ts     # Broker spawn tests
-│   └── paths.test.ts     # Path resolution tests
+│   └── spawn.ts          # Auto-spawn logic with lock file
 ├── ui/
 │   ├── session-list.ts   # Session selection overlay
 │   ├── handover-picker.ts # /handover session picker
@@ -775,7 +779,7 @@ Use pi-messenger for multi-agent swarms working on a shared task. Use pi-interco
 
 ## Limitations
 
-- **Same machine only** — Uses local sockets/pipes, no network support
+- **Local broker** — Sessions share a broker over local sockets/pipes; other machines are reachable only through the `name@machine` ssh relay
 - **No dedicated intercom log** — Messages are kept in Pi session history, but there is no separate intercom transcript or inbox
 - **No attachments UI** — `file`, `snippet`, and `context` attachments are supported in the protocol, but not in the compose overlay
 - **Only connected sessions appear** — The list shows Pi sessions that have loaded `pi-intercom` and successfully registered with the broker, not every open Pi process on the machine

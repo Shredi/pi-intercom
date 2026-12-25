@@ -1,5 +1,5 @@
 import net from "net";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, unlinkSync } from "fs";
 import { join } from "path";
 import { createHash, randomUUID } from "crypto";
 import { writeMessage, createMessageReader, MAX_FRAME_BYTES } from "./framing.ts";
@@ -22,7 +22,8 @@ import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE } fr
 import type { DeliveryState, SessionInfo, Message, BrokerMessage, ExtensionCapability, MessageControl, MessageReceiptStatus } from "../types.ts";
 import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
-import { resolveHerdrLocations } from "../herdr-location.ts";
+import { locateSessions } from "../hosts/index.ts";
+import { publishedHostFields, withLocations } from "./host-fields.ts";
 
 // The broker outlives the Pi that started it, which closes the read end of its output pipe.
 // Without a listener, the EPIPE of a later log line would end the broker.
@@ -54,6 +55,8 @@ const RECEIPT_TIMEOUT_MS = readPositiveIntEnv(process.env.PI_INTERCOM_RECEIPT_TI
 const RECEIPT_PROOF_STATUSES = new Set<MessageReceiptStatus>(["receiver_received", "acknowledged", "queued", "injected"]);
 const LIVENESS_MISSED_INTERVALS = 3;
 const LIVENESS_SWEEP_MS = readPositiveIntEnv(process.env.PI_INTERCOM_LIVENESS_SWEEP_MS, 10_000);
+// How often the broker checks that its socket path still leads to it (see checkEndpointOwnership).
+const ENDPOINT_CHECK_MS = readPositiveIntEnv(process.env.PI_INTERCOM_ENDPOINT_CHECK_MS, 5_000);
 const TCP_KEEPALIVE_DELAY_MS = 30_000;
 
 function readPositiveIntEnv(raw: string | undefined, fallback: number, limit = Infinity): number {
@@ -80,7 +83,9 @@ interface ConnectedSession {
   extensions?: ExtensionCapability[];
   /** Stable Pi session identity used only for live Herdr snapshot joins. This
    * is a self-asserted local-client hint, not authenticated location evidence. */
-  herdrSessionPath?: string;
+  sessionFile?: string;
+  /** Herdr API socket of the client's own Herdr session, also a self-asserted local-client hint. */
+  apiSocket?: string;
   acknowledgesReceipts: boolean;
   /** Heartbeat interval the client promised; absent for clients that never heartbeat. */
   livenessIntervalMs?: number;
@@ -261,6 +266,10 @@ class IntercomBroker {
   private server: net.Server;
   private lastLivenessSweepAt = Date.now();
   private shutdownTimer: NodeJS.Timeout | null = null;
+  // The inode of the socket file this broker bound, so it can tell when the path stops leading to it.
+  private endpointIno: number | null = null;
+  // Whether this broker wrote the TCP endpoint file, so it can tell when another broker rewrote it.
+  private wrotePortFile = false;
   private readonly askTimeoutMs = getAskTimeoutMs();
   private namespaceOwners = new Map<string, NamespaceOwner>();
   private nextOwnerOrder = 1;
@@ -285,6 +294,7 @@ class IntercomBroker {
     const onListening = () => {
       if (typeof LISTEN_TARGET === "string") {
         restrictIntercomRuntimeFile(LISTEN_TARGET);
+        if (process.platform !== "win32") this.endpointIno = statSync(LISTEN_TARGET).ino;
       } else {
         const address = this.server.address();
         if (!address || typeof address === "string") {
@@ -298,6 +308,7 @@ class IntercomBroker {
         };
         writeFileSync(PORT_PATH, `${JSON.stringify(endpoint)}\n`, { mode: INTERCOM_RUNTIME_FILE_MODE });
         restrictIntercomRuntimeFile(PORT_PATH);
+        this.wrotePortFile = true;
       }
       writeFileSync(PID_PATH, String(process.pid), { mode: INTERCOM_RUNTIME_FILE_MODE });
       restrictIntercomRuntimeFile(PID_PATH);
@@ -312,6 +323,44 @@ class IntercomBroker {
     process.on("SIGTERM", () => this.shutdown());
     process.on("SIGINT", () => this.shutdown());
     setInterval(() => this.evictSilentSessions(), LIVENESS_SWEEP_MS).unref();
+    setInterval(() => this.checkEndpointOwnership(), ENDPOINT_CHECK_MS).unref();
+  }
+
+  /**
+   * Whether the endpoint new clients reach still leads to this broker. "unknown" covers a broker
+   * that has not finished starting, a Windows named pipe (which cannot be replaced while bound),
+   * and errors that do not show a replacement.
+   */
+  private endpointState(): "owned" | "replaced" | "unknown" {
+    if (typeof LISTEN_TARGET === "string") {
+      if (this.endpointIno === null) return "unknown";
+      try {
+        return statSync(LISTEN_TARGET).ino === this.endpointIno ? "owned" : "replaced";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return code === "ENOENT" || code === "ENOTDIR" ? "replaced" : "unknown";
+      }
+    }
+    if (!this.wrotePortFile) return "unknown";
+    try {
+      return (JSON.parse(readFileSync(PORT_PATH, "utf8")) as { stateId?: unknown }).stateId === BROKER_STATE_ID ? "owned" : "replaced";
+    } catch (error) {
+      // A malformed file has no errno code and does not show a replacement.
+      return (error as NodeJS.ErrnoException).code === "ENOENT" ? "replaced" : "unknown";
+    }
+  }
+
+  /**
+   * A broker whose socket path was removed or replaced is unreachable for every new
+   * connection, while its connected sessions see nothing wrong. Close those sessions so
+   * they reconnect through the path, and leave the path and pid file to their new owner.
+   */
+  private checkEndpointOwnership(): void {
+    if (this.endpointState() !== "replaced") return;
+    console.log("Intercom broker socket path no longer leads to this broker; closing its sessions so they reconnect");
+    for (const session of this.sessions.values()) session.socket.destroy();
+    // No server.close(): closing a listening Unix socket unlinks its path, which now names the new broker.
+    process.exit(0);
   }
 
   // Local pipes/Unix sockets close when their owning process exits. Silence on an
@@ -573,8 +622,7 @@ class IntercomBroker {
           lastActivity: session.lastActivity,
           ...(session.status !== undefined ? { status: session.status } : {}),
           ...(session.tmuxPane !== undefined ? { tmuxPane: session.tmuxPane } : {}),
-          ...(session.herdrPaneId !== undefined ? { herdrPaneId: session.herdrPaneId } : {}),
-          ...(session.herdrTerminalId !== undefined ? { herdrTerminalId: session.herdrTerminalId } : {}),
+          ...publishedHostFields(session),
           trustedLocal: typeof LISTEN_TARGET === "string" && process.platform !== "win32",
         };
 
@@ -586,7 +634,8 @@ class IntercomBroker {
           lastPresenceBroadcastAt: Date.now(),
           ownerOrder: previous?.ownerOrder ?? this.nextOwnerOrder++,
           extensions,
-          ...(session.herdrSessionPath ? { herdrSessionPath: session.herdrSessionPath } : {}),
+          ...(session.herdrSessionPath ? { sessionFile: session.herdrSessionPath } : {}),
+          ...(session.herdrSocketPath ? { apiSocket: session.herdrSocketPath } : {}),
           acknowledgesReceipts: session.acknowledgesReceipts === true,
           ...(session.livenessIntervalMs !== undefined ? { livenessIntervalMs: session.livenessIntervalMs } : {}),
           lastInboundAt: Date.now(),
@@ -699,32 +748,17 @@ class IntercomBroker {
         if (!requester || requester.socket !== socket) {
           throw new Error("List session not found");
         }
-        const sessions = Array.from(this.sessions.values())
-          .filter(session => sameScope(session.scopeId, requester.scopeId))
-          .map(s => s.info);
+        const scoped = Array.from(this.sessions.values())
+          .filter(session => sameScope(session.scopeId, requester.scopeId));
+        const sessions = scoped.map(s => s.info);
         const requestId = clientMessage.requestId;
-        // Resolve all hosted panes from one bounded live snapshot. Never retain
-        // the result: moved panes must be re-resolved by the next list request.
-        const herdrSessionPaths = new Map(
-          Array.from(this.sessions.values())
-            .filter(session => sameScope(session.scopeId, requester.scopeId) && session.herdrSessionPath)
-            .map(session => [session.info.id, session.herdrSessionPath!] as const),
-        );
-        void resolveHerdrLocations(sessions, { sessionPaths: herdrSessionPaths })
-          .then((resolvedSessions) => writeMessage(socket, { type: "sessions", requestId, sessions: resolvedSessions }))
-          .catch((cause) => {
-            const detail = cause instanceof Error ? cause.message : String(cause);
-            const fallback = sessions.map((session) => {
-              const paneId = session.herdrPaneId ?? session.herdrTerminalId;
-              return {
-                ...session,
-                herdrLocation: paneId
-                  ? { status: "unavailable" as const, paneId, reason: "command_failed" as const, detail }
-                  : { status: "not_hosted" as const },
-              };
-            });
-            writeMessage(socket, { type: "sessions", requestId, sessions: fallback });
-          });
+        // Resolve every hosted pane live on each list. Never retain the
+        // result: moved panes must be re-resolved by the next list request.
+        const lookups = scoped.flatMap(({ info, sessionFile, apiSocket }) => info.hostPane
+          ? [{ sessionId: info.id, pane: info.hostPane, sessionFile, apiSocket }]
+          : []);
+        void locateSessions(lookups)
+          .then((locations) => writeMessage(socket, { type: "sessions", requestId, sessions: withLocations(sessions, locations) }));
         break;
       }
 
@@ -1927,27 +1961,27 @@ class IntercomBroker {
     this.messageReceiptRoutes.clear();
     this.disconnectedSessions.clear();
     this.mailboxMessages.length = 0;
-    if (typeof LISTEN_TARGET === "string" && process.platform !== "win32") {
+    // Remove only the files this broker wrote: after a replacement they belong to the new broker,
+    // and removing them would cut every session off from it.
+    if (this.endpointState() === "owned") {
       try {
-        unlinkSync(LISTEN_TARGET);
+        unlinkSync(typeof LISTEN_TARGET === "string" ? LISTEN_TARGET : PORT_PATH);
       } catch {
-        // The socket may already be gone if shutdown started after a disconnect.
+        // The endpoint may already be gone if shutdown started after a disconnect.
       }
     }
     try {
-      unlinkSync(PORT_PATH);
-    } catch {
-      // The TCP endpoint file only exists when opt-in TCP transport is active.
-    }
-    try {
-      unlinkSync(PID_PATH);
+      if (readFileSync(PID_PATH, "utf8").trim() === String(process.pid)) unlinkSync(PID_PATH);
     } catch {
       // The PID file may already be gone if startup never completed.
     }
-    this.server.close();
+    // No server.close(): closing a listening Unix socket unlinks its path, even one another broker now owns.
     process.exit(0);
   }
 }
 
+// stderr is a pipe to the session that started the broker (see getBrokerSpawnOptions). After that
+// session exits, a logged error fails with EPIPE, and an unhandled stream error would kill the broker.
+process.stderr.on("error", () => {});
 await assertNoLiveBroker(PID_PATH);
 new IntercomBroker().start();

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter, once } from "node:events";
@@ -42,9 +42,10 @@ const previousHcTerminalId = process.env.HC_TERMINAL_ID;
 process.env.HOME = sharedHomeDir;
 process.env.USERPROFILE = sharedHomeDir;
 // Synthetic extension harnesses are not running in the parent test runner's
-// Herdr pane or Herdr app terminal. Individual Herdr integration cases register an explicit pane id.
+// Herdr pane, Herdr app terminal or Rex block. Individual Herdr and Rex integration cases register an explicit pane id.
 delete process.env.HERDR_PANE_ID;
 delete process.env.HC_TERMINAL_ID;
+delete process.env.REX_BLOCK;
 const { IntercomClient, IntercomSessionHeldError } = await import("./broker/client.ts");
 const { getTsxLoaderPath } = await import("./broker/spawn.ts");
 const tsxImportArgs = ["--import", pathToFileURL(getTsxLoaderPath()).href];
@@ -599,6 +600,19 @@ async function waitForPendingAskRecordRemoved(messageId: string): Promise<void> 
   assert.equal(existsSync(filePath), false);
 }
 
+/** A broker that runs `fixtureBin` as herdr; it reads HERDR_BIN from its environment at start. */
+async function setupClientsWithHerdr(fixtureBin: string) {
+  chmodSync(fixtureBin, 0o755);
+  const previous = process.env.HERDR_BIN;
+  process.env.HERDR_BIN = fixtureBin;
+  try {
+    return await setupClients();
+  } finally {
+    if (previous === undefined) delete process.env.HERDR_BIN;
+    else process.env.HERDR_BIN = previous;
+  }
+}
+
 async function waitForSessionByName(client: InstanceType<typeof IntercomClient>, name: string, timeoutMs = 2000): Promise<SessionInfo> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -744,6 +758,30 @@ test("extension keeps retrying after a failed background reconnect", { concurren
   }
 });
 
+test("extension keeps retrying after a failed tool-triggered connect", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const harness = createExtensionHarness("tool-retry-worker", { sessionId: "tool-retry-worker-session" });
+  let setup: Awaited<ReturnType<typeof setupClients>> | undefined;
+
+  try {
+    await withIntercomConfig({ brokerCommand: path.join(sharedHomeDir, "missing-broker") }, () => {
+      piIntercomExtension(harness.pi as never);
+    });
+    await harness.emitLifecycle("session_start");
+    // Let the startup connect fail and queue its 1 s retry, then fail a tool connect before that
+    // retry fires: the tool connect cancels the pending retry, so it must queue its own.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
+    const result = await intercomTool.execute("tool-retry-list", { action: "list" }, new AbortController().signal, undefined, harness.ctx);
+    assert.match(result.content[0]!.text, /^Intercom not connected:/);
+    setup = await setupClients();
+    await waitForSessionByName(setup.planner, "tool-retry-worker", 5000);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await setup?.cleanup();
+  }
+});
+
 test("broker keeps a session id with its live holder and releases it from a dead one", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   // Registered pids are client-supplied; a sleeping child stands in for another live process.
@@ -784,7 +822,7 @@ test("broker keeps a session id with its live holder and releases it from a dead
   }
 });
 
-test("a session refused for a held id stops retrying, tells the user once, and retries after reload", { concurrency: false }, async () => {
+test("a session refused for a held id tells the user once and rejoins without /reload once the holder closes", { concurrency: false }, async () => {
   const { planner, cleanup } = await setupClients();
   const otherProcess = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
   const holder = new IntercomClient();
@@ -801,19 +839,19 @@ test("a session refused for a held id stops retrying, tells the user once, and r
     piIntercomExtension(harness.pi as never);
     await harness.emitLifecycle("session_start");
     await waitForCondition(() => notifications.length > 0, "held-id notification");
-    assert.match(notifications[0]!, new RegExp(`held by process ${otherProcess.pid} in /elsewhere\\. Close that session and run /reload`));
+    assert.match(notifications[0]!, new RegExp(`held by process ${otherProcess.pid} in /elsewhere\\. This session rejoins automatically once that session closes`));
     assert.deepEqual(harness.entries.filter((entry) => entry.type === "intercom_session_held").map((entry) => (entry.data as { holder?: unknown }).holder),
       [{ pid: otherProcess.pid, cwd: "/elsewhere", name: "holder" }]);
 
-    // With the holder gone, a retrying session would register within its 1 s backoff.
-    await holder.disconnect();
-    await waitForNoSessionId(planner, "held-session");
+    // The 1 s backoff retry is refused while the holder lives. A tool call while held cancels the
+    // pending retry and is refused too; the retry it queues succeeds once the holder is gone.
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    assert.equal((await planner.listSessions()).some((session) => session.id === "held-session"), false);
+    const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
+    const result = await intercomTool.execute("list-while-held", { action: "list" }, new AbortController().signal, undefined, harness.ctx);
+    assert.match(result.content[0]!.text, /^Intercom not connected:/);
+    await holder.disconnect();
+    assert.equal((await waitForSessionByName(planner, "held-worker", 6000)).id, "held-session");
     assert.equal(notifications.length, 1);
-
-    await harness.emitLifecycle("session_start");
-    await waitForSessionId(planner, "held-session");
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await holder.disconnect().catch(() => undefined);
@@ -1314,16 +1352,7 @@ test("all-non-Herdr rosters preserve upstream structured and text output without
   const marker = path.join(fixtureDir, "invoked");
   const fixtureBin = path.join(fixtureDir, "herdr-must-not-run");
   writeFileSync(fixtureBin, `#!/bin/sh\ntouch ${JSON.stringify(marker)}\nexit 99\n`);
-  chmodSync(fixtureBin, 0o755);
-  const previousHerdrBin = process.env.HERDR_BIN;
-  process.env.HERDR_BIN = fixtureBin;
-  let setup: Awaited<ReturnType<typeof setupClients>>;
-  try {
-    setup = await setupClients();
-  } finally {
-    if (previousHerdrBin === undefined) delete process.env.HERDR_BIN;
-    else process.env.HERDR_BIN = previousHerdrBin;
-  }
+  const setup = await setupClientsWithHerdr(fixtureBin);
   const harness = createExtensionHarness("plain-worker", { sessionId: "plain-worker-session" });
 
   try {
@@ -1359,16 +1388,7 @@ console.log(JSON.stringify({ result: { snapshot: {
   workspaces: [{ workspace_id: "workspace-current", label: "Research" }]
 } } }));
 `);
-  chmodSync(fixtureBin, 0o755);
-  const previousHerdrBin = process.env.HERDR_BIN;
-  process.env.HERDR_BIN = fixtureBin;
-  let setup: Awaited<ReturnType<typeof setupClients>>;
-  try {
-    setup = await setupClients();
-  } finally {
-    if (previousHerdrBin === undefined) delete process.env.HERDR_BIN;
-    else process.env.HERDR_BIN = previousHerdrBin;
-  }
+  const setup = await setupClientsWithHerdr(fixtureBin);
   const worker = new IntercomClient();
 
   try {
@@ -1397,6 +1417,62 @@ console.log(JSON.stringify({ result: { snapshot: {
   }
 });
 
+test("broker resolves each Herdr pane against the snapshot of its own Herdr session", { concurrency: false }, async () => {
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-herdr-sessions-"));
+  const fixtureBin = path.join(fixtureDir, "herdr-fixture");
+  const betaSocket = path.join(fixtureDir, "beta", "herdr.sock");
+  // Two Herdr sessions with the same workspace-qualified pane ids. The fixture
+  // answers for the session its HERDR_SOCKET_PATH names, as `herdr api snapshot` does.
+  writeFileSync(fixtureBin, `#!/usr/bin/env node
+const name = process.env.HERDR_SOCKET_PATH === ${JSON.stringify(betaSocket)} ? "beta" : "alpha";
+console.log(JSON.stringify({ result: { snapshot: {
+  panes: [
+    { pane_id: "w1:p1", tab_id: "w1:t1", workspace_id: "w1", agent_session: { kind: "path", source: "herdr:pi", value: "/sessions/" + name + ".jsonl" } },
+    { pane_id: "w1:p2", tab_id: "w1:t1", workspace_id: "w1" }
+  ],
+  tabs: [{ tab_id: "w1:t1", workspace_id: "w1", label: name + " tab" }],
+  workspaces: [{ workspace_id: "w1", label: name }]
+} } }));
+`);
+  const setup = await setupClientsWithHerdr(fixtureBin);
+  const olderClient = new IntercomClient();
+  const noSessionFile = new IntercomClient();
+  const harness = createExtensionHarness("beta-pi", { sessionId: "beta-pi-session" });
+  Object.assign(harness.ctx.sessionManager, { getSessionFile: () => "/sessions/beta.jsonl" });
+  const previousSocketPath = process.env.HERDR_SOCKET_PATH;
+
+  try {
+    const registration = { cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+    // A client that registers no socket is resolved in the broker's own Herdr session.
+    await olderClient.connect({ ...registration, name: "alpha-older", herdrPaneId: "w1:p1", herdrSessionPath: "/sessions/alpha.jsonl" });
+    // Without a session file the pane id is the only key, and w1:p2 exists in both Herdr sessions.
+    await noSessionFile.connect({ ...registration, name: "beta-no-session-file", herdrPaneId: "w1:p2", herdrSocketPath: betaSocket });
+    process.env.HERDR_PANE_ID = "w1:p1";
+    process.env.HERDR_SOCKET_PATH = betaSocket;
+    const { default: piIntercomExtension } = await import("./index.ts");
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    await waitForSessionByName(setup.planner, "beta-pi");
+
+    const workspaces = new Map((await setup.planner.listSessions()).map((session) => [
+      session.name,
+      session.herdrLocation?.status === "current" ? session.herdrLocation.workspace.label : session.herdrLocation?.status,
+    ]));
+    assert.equal(workspaces.get("alpha-older"), "alpha");
+    assert.equal(workspaces.get("beta-no-session-file"), "beta");
+    assert.equal(workspaces.get("beta-pi"), "beta");
+  } finally {
+    delete process.env.HERDR_PANE_ID;
+    if (previousSocketPath === undefined) delete process.env.HERDR_SOCKET_PATH;
+    else process.env.HERDR_SOCKET_PATH = previousSocketPath;
+    await harness.emitLifecycle("session_shutdown");
+    await olderClient.disconnect().catch(() => undefined);
+    await noSessionFile.disconnect().catch(() => undefined);
+    await setup.cleanup();
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
 test("list workspaceId and tabId filters show only peers in that Herdr location", { concurrency: false }, async () => {
   const fixtureDir = mkdtempSync(path.join(tmpdir(), "pi-intercom-herdr-filter-"));
   const fixtureBin = path.join(fixtureDir, "herdr-fixture");
@@ -1410,16 +1486,7 @@ console.log(JSON.stringify({ result: { snapshot: {
   workspaces: [{ workspace_id: "ws-a", label: "Alpha" }, { workspace_id: "ws-b", label: "Beta" }]
 } } }));
 `);
-  chmodSync(fixtureBin, 0o755);
-  const previousHerdrBin = process.env.HERDR_BIN;
-  process.env.HERDR_BIN = fixtureBin;
-  let setup: Awaited<ReturnType<typeof setupClients>>;
-  try {
-    setup = await setupClients();
-  } finally {
-    if (previousHerdrBin === undefined) delete process.env.HERDR_BIN;
-    else process.env.HERDR_BIN = previousHerdrBin;
-  }
+  const setup = await setupClientsWithHerdr(fixtureBin);
   const workerA = new IntercomClient();
   const workerB = new IntercomClient();
   const harness = createExtensionHarness("filter-caller", { sessionId: "filter-caller-session" });
@@ -1444,7 +1511,7 @@ console.log(JSON.stringify({ result: { snapshot: {
     const byTab = await list({ tabId: "tab-b" });
     assert.match(byTab, /^\*\*Other sessions \(tab: tab-b\):\*\*\n• worker-b /);
     assert.doesNotMatch(byTab, /worker-a|planner|orchestrator/);
-    assert.equal(await list({ workspaceId: "ws-a", tabId: "tab-b" }), "**Other sessions (workspace: ws-a, tab: tab-b):**\nNo other sessions in this Herdr location.");
+    assert.equal(await list({ workspaceId: "ws-a", tabId: "tab-b" }), "**Other sessions (workspace: ws-a, tab: tab-b):**\nNo other sessions in this location.");
     assert.match(await list({}), /worker-a[\s\S]*worker-b|worker-b[\s\S]*worker-a/);
   } finally {
     await harness.emitLifecycle("session_shutdown");
@@ -1452,6 +1519,153 @@ console.log(JSON.stringify({ result: { snapshot: {
     await workerB.disconnect().catch(() => undefined);
     await setup.cleanup();
     rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A stand-in for the rex CLI, in the shapes Rex prints. It
+ * appends each call's arguments to calls.jsonl. `session inspect` answers from
+ * where.json ({ block: [session, sessionLabel, window, windowLabel] }), which a
+ * test rewrites to move a block. split creates "block:new".
+ */
+function rexFixture(where: Record<string, [string, string, string, string]>) {
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-intercom-rex-"));
+  const bin = path.join(dir, "rex-fixture");
+  const wherePath = path.join(dir, "where.json");
+  const callsPath = path.join(dir, "calls.jsonl");
+  writeFileSync(wherePath, JSON.stringify(where));
+  writeFileSync(callsPath, "");
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(3);
+fs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + "\\n");
+if (args[0] === "session" && args[1] === "inspect") {
+  const block = args[2];
+  const w = JSON.parse(fs.readFileSync(${JSON.stringify(wherePath)}, "utf-8"))[block];
+  if (!w) { console.error("Error: session target " + JSON.stringify(block) + " not found"); process.exit(3); }
+  console.log(JSON.stringify({ session_id: w[0], label: w[1], windows: [{ window_id: w[2], label: w[3], layers: [{ kind: "tiled", blocks: [{ block_id: block }] }] }] }));
+} else if (args[0] === "split") {
+  console.log(JSON.stringify({ anchor_id: args[4], block_ids: ["block:new"], revision: 2 }));
+}
+`);
+  chmodSync(bin, 0o755);
+  return {
+    dir,
+    bin,
+    move: (next: Record<string, [string, string, string, string]>) => writeFileSync(wherePath, JSON.stringify(next)),
+    calls: (): string[][] => readFileSync(callsPath, "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]),
+  };
+}
+
+test("broker resolves Rex blocks live, and list filters by Rex session and window", { concurrency: false, skip: process.platform === "win32" }, async () => {
+  const rex = rexFixture({ "block:a": ["session:a", "Alpha", "window:a", "Editor"], "block:b": ["session:b", "Beta", "window:b", "Tests"] });
+  const setup = await withEnv("REX_BIN", rex.bin, () => setupClients());
+  const workers = [new IntercomClient(), new IntercomClient(), new IntercomClient()];
+  const harness = createExtensionHarness("rex-caller", { sessionId: "rex-caller-session" });
+
+  try {
+    for (const [index, [name, rexBlockId]] of ([["rex-a", "block:a"], ["rex-b", "block:b"], ["rex-gone", "block:gone"]] as const).entries()) {
+      await workers[index]!.connect({ name, cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), hostPane: { kind: "rex", id: rexBlockId } });
+    }
+    const a = await waitForSessionByName(setup.planner, "rex-a");
+    assert.deepEqual(a.hostLocation && { ...a.hostLocation, refreshedAt: 0 }, {
+      status: "current", kind: "rex", workspace: { id: "session:a", label: "Alpha" }, tab: { id: "window:a", label: "Editor" }, paneId: "block:a", refreshedAt: 0,
+    });
+
+    // The block moves to another window and session: the next list shows where it is now.
+    rex.move({ "block:a": ["session:c", "Gamma", "window:c", "Moved"], "block:b": ["session:b", "Beta", "window:b", "Tests"] });
+    const moved = await waitForSessionByName(setup.planner, "rex-a");
+    assert.deepEqual(moved.hostLocation?.status === "current" && [moved.hostLocation.workspace.id, moved.hostLocation.tab.id], ["session:c", "window:c"]);
+    rex.move({ "block:a": ["session:a", "Alpha", "window:a", "Editor"], "block:b": ["session:b", "Beta", "window:b", "Tests"] });
+
+    const { default: piIntercomExtension } = await import("./index.ts");
+    piIntercomExtension(harness.pi as never);
+    await harness.emitLifecycle("session_start");
+    await waitForSessionByName(setup.planner, "rex-caller");
+    const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
+    const list = async (params: Record<string, string>) => {
+      const result = await intercomTool.execute("rex-list", { action: "list", ...params }, new AbortController().signal, undefined, harness.ctx);
+      return result.content.map((part) => part.text).join("\n").split("\n\n")[1];
+    };
+    const bySession = await list({ workspaceId: "session:a" });
+    assert.match(bySession, /^\*\*Other sessions \(workspace: session:a\):\*\*\n• rex-a .* · Rex Alpha \[session:a\] \/ Editor \[window:a\] \/ pane block:a/);
+    assert.doesNotMatch(bySession, /rex-b|rex-gone|planner/);
+    const byWindow = await list({ tabId: "window:b" });
+    assert.match(byWindow, /^\*\*Other sessions \(tab: window:b\):\*\*\n• rex-b /);
+    assert.doesNotMatch(byWindow, /rex-a|rex-gone|planner/);
+    assert.match(await list({}), /rex-gone .* · Rex location unavailable: pane_missing \(pane block:gone\)/);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    for (const worker of workers) await worker.disconnect().catch(() => undefined);
+    await setup.cleanup();
+    rmSync(rex.dir, { recursive: true, force: true });
+  }
+});
+
+test("in a Rex block, /handover to a project path splits beside the caller, starts Pi and delivers", { concurrency: false, skip: process.platform === "win32" }, async () => {
+  const rex = rexFixture({});
+  const project = realpathSync(mkdtempSync(path.join(tmpdir(), "rex-handover-")));
+  const setup = await withEnv("REX_BIN", rex.bin, () => setupClients());
+  const notes: string[] = [];
+  // The TUI can't run here: the generated summary and the review editor are stand-ins.
+  const harness = createExtensionHarness("rex-handover-sender", {
+    sessionId: "rex-handover-sender-session",
+    hasUI: true,
+    ui: {
+      custom: async () => ({ text: "## Next task\nSay hello." }),
+      editor: async (_title: string, text: string) => text,
+      notify: (message: string) => { notes.push(message); },
+    },
+  });
+  const worker = new IntercomClient();
+  const received: Message[] = [];
+  worker.on("message", (_from: SessionInfo, message: Message) => received.push(message));
+
+  try {
+    await withEnv("REX_BIN", rex.bin, () => withEnv("REX_BLOCK", "block:caller", async () => {
+      const { default: piIntercomExtension } = await import("./index.ts");
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      await waitForSessionByName(setup.planner, "rex-handover-sender");
+
+      const handedOver = Promise.resolve(harness.commands.get("handover")!(`${project} Say hello.`, harness.ctx));
+      await waitForCondition(() => rex.calls().some((args) => args[0] === "send-key"), "Pi to be typed into the new pane");
+      await worker.connect({ name: "rex-handover-worker", cwd: project, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+      await handedOver;
+
+      await waitForCondition(() => received.some((message) => message.content.text.includes("Say hello.")), "the handover to arrive");
+      assert.match(notes.join("\n"), /Opened project pane block:new for /);
+      assert.deepEqual(rex.calls().filter((args) => args[0] !== "session")[0],
+        ["split", "-s", "block:caller", "-b", "block:caller", "--split", "right", "-c", project, "--focus=true", "--json"]);
+    }));
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await worker.disconnect().catch(() => undefined);
+    await setup.cleanup();
+    rmSync(rex.dir, { recursive: true, force: true });
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("broker publishes a registered hostPane with only its kind and ID, and the matching Herdr alias", { concurrency: false }, async () => {
+  const { planner, cleanup } = await setupClients();
+  const rex = new IntercomClient();
+  const app = new IntercomClient();
+  const registration = { cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+
+  try {
+    await rex.connect({ ...registration, name: "rex-worker", hostPane: { kind: "rex", id: "block:a" } });
+    // hostPane decides the aliases: a stale herdrPaneId is not published, and the session file stays with the broker.
+    await app.connect({ ...registration, name: "app-worker", hostPane: { kind: "herdr-app", id: "t3" }, herdrPaneId: "stale", herdrSessionPath: "/private.jsonl" });
+    const rexSession = await waitForSessionByName(planner, "rex-worker");
+    const appSession = await waitForSessionByName(planner, "app-worker");
+    assert.deepEqual([rexSession.hostPane, rexSession.herdrPaneId, rexSession.herdrTerminalId], [{ kind: "rex", id: "block:a" }, undefined, undefined]);
+    assert.deepEqual([appSession.hostPane, appSession.herdrPaneId, appSession.herdrTerminalId], [{ kind: "herdr-app", id: "t3" }, undefined, "t3"]);
+    assert.equal("herdrSessionPath" in appSession, false);
+  } finally {
+    await rex.disconnect().catch(() => undefined);
+    await app.disconnect().catch(() => undefined);
+    await cleanup();
   }
 });
 
@@ -1595,7 +1809,8 @@ test("broker disconnects a connection that exceeds the local rate limit", { conc
 
   try {
     raw.socket.on("error", () => undefined);
-    const closed = once(raw.socket, "close");
+    // events.once rejects on "error": a reset is also the broker disconnecting, so wait for "close" alone.
+    const closed = new Promise((resolve) => raw.socket.once("close", resolve));
     for (let i = 0; i < 300; i += 1) {
       raw.writeMessage(raw.socket, { type: "list", requestId: `flood-${i}` });
     }
@@ -3298,7 +3513,7 @@ test("busy interactive sessions steer top-level asks without aborting", { concur
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
 
     const target = await waitForSessionByName(planner, "interactive-worker");
@@ -3314,7 +3529,7 @@ test("busy interactive sessions steer top-level asks without aborting", { concur
     assert.equal(abortCount, 0);
     assert.equal(harness.sentMessages.length, 1);
     assert.equal(harness.sentMessages[0]?.message.customType, "intercom_message");
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
     assert.match(harness.sentMessages[0]?.message.content ?? "", /Can you respond after your current turn/);
     assert.match(harness.sentMessages[0]?.message.content ?? "", /replyTo: "interactive-busy-\\"ask"/);
 
@@ -3378,6 +3593,24 @@ test("on Pi 1.2.0 and newer, idle sessions wake through triggerTurn without a wa
     await waitForCondition(() => harness.sentMessages.length === 1, "injected message");
     assert.deepEqual(harness.sentMessages[0]?.options, { triggerTurn: true });
     assert.deepEqual(harness.userMessages, []);
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+  }
+});
+
+test("Pi before 0.87 keeps steering a busy message: it has no agent_before_settle", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { planner, cleanup } = await setupClients();
+  const harness = createExtensionHarness("old-pi-worker", { hasUI: true, isIdle: () => false, sessionId: "session-old-pi-worker" });
+  try {
+    piIntercomExtension(harness.pi as never, "0.86.0");
+    await harness.emitLifecycle("session_start");
+    const worker = await waitForSessionByName(planner, "old-pi-worker");
+    await harness.emitLifecycle("agent_start");
+    assert.equal((await planner.send(worker.id, { text: "busy on old Pi" })).delivered, true);
+    await waitForCondition(() => harness.sentMessages.length === 1, "busy message");
+    assert.deepEqual(harness.sentMessages[0]?.options, { deliverAs: "steer" });
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
@@ -3508,7 +3741,7 @@ test("busy interactive sessions steer same-sender messages in sequence order", {
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const worker = await waitForSessionByName(planner, "sequence-worker");
     await harness.emitLifecycle("agent_start");
@@ -3525,8 +3758,8 @@ test("busy interactive sessions steer same-sender messages in sequence order", {
     assert.equal(harness.sentMessages.length, 2);
     assert.match(harness.sentMessages[0]?.message.content ?? "", /First steered message/);
     assert.match(harness.sentMessages[1]?.message.content ?? "", /Second steered message/);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
-    assert.equal(harness.sentMessages[1]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
+    assert.equal(harness.sentMessages[1]?.options?.triggerTurn, false);
 
     idle = true;
     await harness.emitLifecycle("agent_end");
@@ -3671,7 +3904,7 @@ test("held inbound messages steer when an agent run is busy after compaction", {
   const { planner, cleanup } = await setupClients();
   const harness = createExtensionHarness("compact-busy", { hasUI: true, isIdle: () => false });
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const target = await waitForSessionByName(planner, "compact-busy");
     assert.equal((await planner.send(target.id, { messageId: "compact-busy-message", text: "Steer later" })).delivered, true);
@@ -3679,7 +3912,7 @@ test("held inbound messages steer when an agent run is busy after compaction", {
     assert.equal(harness.sentMessages.length, 0);
     await harness.emitLifecycle("agent_start");
     assert.equal(harness.sentMessages.length, 1);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
   } finally {
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
@@ -3757,7 +3990,7 @@ test("explicit cancel acknowledges that a steered inbound message may already be
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const worker = await waitForSessionByName(planner, "cancel-worker");
     await harness.emitLifecycle("agent_start");
@@ -3769,7 +4002,7 @@ test("explicit cancel acknowledges that a steered inbound message may already be
     assert.equal((await planner.send(worker.id, { messageId: "cancel-steered", text: "Cancel after steering", expectsReply: true })).delivered, true);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(harness.sentMessages.length, 1);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
     assert.equal((await planner.cancelMessage("cancel-steered")).delivered, true);
     await new Promise((resolve) => setTimeout(resolve, 20));
 
@@ -3799,7 +4032,7 @@ test("intercom cancel action requests cancellation for a sent message", { concur
 
   try {
     piIntercomExtension(senderHarness.pi as never);
-    piIntercomExtension(receiverHarness.pi as never);
+    piIntercomExtension(receiverHarness.pi as never, "0.87.1");
     await senderHarness.emitLifecycle("session_start");
     await receiverHarness.emitLifecycle("session_start");
     await waitForSessionByName(planner, "cancel-tool-worker");
@@ -3812,7 +4045,7 @@ test("intercom cancel action requests cancellation for a sent message", { concur
     assert.notEqual(messageId, "undefined");
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(receiverHarness.sentMessages.length, 1);
-    assert.equal(receiverHarness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(receiverHarness.sentMessages[0]?.options?.triggerTurn, false);
 
     const cancelResult = await intercomTool.execute("cancel-message", { action: "cancel", messageId }, new AbortController().signal, undefined, senderHarness.ctx);
     assert.equal(cancelResult.details?.delivered, true);
@@ -3839,7 +4072,7 @@ test("same-sender supersede reports an already-steered inbound message", { concu
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const worker = await waitForSessionByName(planner, "supersede-worker");
     await harness.emitLifecycle("agent_start");
@@ -3859,8 +4092,8 @@ test("same-sender supersede reports an already-steered inbound message", { concu
     assert.equal(harness.sentMessages.length, 2);
     assert.match(harness.sentMessages[0]?.message.content ?? "", /Old steered message/);
     assert.match(harness.sentMessages[1]?.message.content ?? "", /Replacement message/);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
-    assert.equal(harness.sentMessages[1]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
+    assert.equal(harness.sentMessages[1]?.options?.triggerTurn, false);
     const details = harness.sentMessages[1]?.message.details as { message?: Message } | undefined;
     assert.equal(details?.message?.supersedes, "superseded-message");
 
@@ -3926,7 +4159,7 @@ test("replied steered asks are not injected again after the current turn", { con
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const worker = await waitForSessionByName(planner, "reply-while-busy-worker");
     await harness.emitLifecycle("agent_start");
@@ -3940,7 +4173,7 @@ test("replied steered asks are not injected again after the current turn", { con
     })).delivered, true);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(harness.sentMessages.length, 1);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
 
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
     const result = await intercomTool.execute("reply-while-busy", {
@@ -4033,7 +4266,7 @@ test("steered inbound messages are not reinjected after shutdown", { concurrency
   });
 
   try {
-    piIntercomExtension(harness.pi as never);
+    piIntercomExtension(harness.pi as never, "0.87.1");
     await harness.emitLifecycle("session_start");
     const target = await waitForSessionByName(planner, "disposed-worker");
     await harness.emitLifecycle("agent_start");
@@ -4050,7 +4283,7 @@ test("steered inbound messages are not reinjected after shutdown", { concurrency
     assert.equal(delivered.delivered, true);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(harness.sentMessages.length, 1);
-    assert.equal(harness.sentMessages[0]?.options?.deliverAs, "steer");
+    assert.equal(harness.sentMessages[0]?.options?.triggerTurn, false);
 
     await harness.emitLifecycle("session_shutdown");
     idle = true;

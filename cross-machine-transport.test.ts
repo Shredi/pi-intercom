@@ -24,7 +24,7 @@ function discoveryResult(command: string, args: string[]) {
   return undefined;
 }
 
-test("discovers only the selected machine and sends hostile message text only on stdin", async () => {
+test("discovers only the selected machine and relays hostile message text only on stdin, over non-interactive SSH", async () => {
   const calls: Array<{ command: string; args: string[]; stdin?: string; timeoutMs?: number }> = [];
   const run: CommandRunner = async (command, args, stdin, timeoutMs) => {
     calls.push({ command, args, stdin, timeoutMs });
@@ -50,7 +50,8 @@ test("discovers only the selected machine and sends hostile message text only on
   assert.equal(calls.some((call) => call.args.includes("disabled")), false);
   const ssh = calls.at(-1)!;
   assert.equal(ssh.command, "ssh");
-  assert.deepEqual(ssh.args, ["workstation.example", "/opt/pi tools/pi-intercom --profile trusted relay --envelope-stdin --json"]);
+  // Found through Herdr, yet the relay is a direct ssh call: a prompt would take over Pi's terminal.
+  assert.deepEqual(ssh.args, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "workstation.example", "/opt/pi tools/pi-intercom --profile trusted relay --envelope-stdin --json"]);
   assert.equal(ssh.args.some((arg) => arg.includes(hostileText)), false);
   assert.equal(JSON.parse(ssh.stdin!).text, hostileText);
   assert.equal(ssh.timeoutMs, DELIVERY_TIMEOUT_MS);
@@ -100,6 +101,35 @@ test("rejects empty or control-character remote commands before invoking SSH", a
     );
     assert.equal(calls.includes("ssh"), false);
   }
+});
+
+test("discovery commands receive EOF without an unused stdin pipe, and explicit empty input keeps the pipe", async () => {
+  for (const [input, pipe] of [[undefined, false], ["", true]] as const) {
+    const result = await runCommand(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const stat = fs.fstatSync(0);
+      process.stdout.write(JSON.stringify({ pipe: stat.isFIFO() || stat.isSocket(), input: fs.readFileSync(0, "utf8") }));
+    `], input, 5_000);
+    assert.equal(result.code, 0);
+    assert.deepEqual(JSON.parse(result.stdout), { pipe, input: "" });
+  }
+});
+
+test("discovery failures report that relay was not attempted", async () => {
+  let relayAttempted = false;
+  const run: CommandRunner = async (command, args) => {
+    if (command === "ssh") {
+      relayAttempted ||= args.at(-1)?.includes(" relay ") ?? false;
+      throw new Error("Cannot call end after a stream was destroyed");
+    }
+    return discoveryResult(command, args)!;
+  };
+  // Herdr does not list "outside", so the SSH roster lookup runs and fails.
+  await assert.rejects(
+    sendCrossMachine("outside@workstation", "not sent", origin, { run, herdrBin: "herdr" }),
+    /discovery.*before relay.*No message was sent/,
+  );
+  assert.equal(relayAttempted, false);
 });
 
 test("runCommand returns an awaitable timeout result after terminating its child", async () => {
@@ -158,6 +188,48 @@ test("non-JSON and incompatible remote output report incompatible relay support"
       /no compatible relay support and needs upgrading/,
     );
   }
+  const run: CommandRunner = async (command, args) => discoveryResult(command, args) ?? { code: 1, stdout: "", stderr: "unknown command: relay\n" };
+  await assert.rejects(
+    sendCrossMachine("reviewer@workstation", "hi", origin, { run, herdrBin: "herdr" }),
+    /needs upgrading \(exit 1: unknown command: relay\)\.$/,
+  );
+});
+
+test("relay failures without JSON say what failed and whether the message may have arrived", async () => {
+  const cases: Array<{ result: { code: number; stdout: string; stderr: string; timedOut?: boolean }; expected: RegExp }> = [
+    {
+      result: { code: 255, stdout: "", stderr: "user@workstation.example: Permission denied (publickey).\n" },
+      expected: /^ssh to "workstation" failed: user@workstation\.example: Permission denied \(publickey\)\. Check that `ssh workstation\.example` connects without a password or host-key prompt\. If the connection dropped after the relay started, the message may still have arrived\.$/,
+    },
+    {
+      result: { code: 127, stdout: "", stderr: "bash: line 1: pi-intercom: command not found\n" },
+      expected: /^`pi-intercom` could not run on "workstation" over non-interactive SSH \(bash: line 1: pi-intercom: command not found\)\. Check that pi-intercom 0\.15 or later is installed there, that crossMachine\.remoteCommand is an absolute path, and that `node` is on SSH's PATH\. No message was sent\.$/,
+    },
+    {
+      result: { code: 143, stdout: "", stderr: "", timedOut: true },
+      expected: /^SSH relay to "workstation" timed out after 15 s\. The message may or may not have arrived; check before sending it again\.$/,
+    },
+  ];
+  for (const { result, expected } of cases) {
+    const run: CommandRunner = async (command, args) => discoveryResult(command, args) ?? result;
+    await assert.rejects(sendCrossMachine("reviewer@workstation", "hi", origin, { run, herdrBin: "herdr" }), (error: Error) => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /needs upgrading/);
+      return true;
+    });
+  }
+});
+
+test("a relay runner error names the machine and says the outcome is unknown", async () => {
+  const run: CommandRunner = async (command, args) => {
+    const discovery = discoveryResult(command, args);
+    if (discovery) return discovery;
+    throw new Error("write EPIPE");
+  };
+  await assert.rejects(
+    sendCrossMachine("reviewer@workstation", "hi", origin, { run, herdrBin: "herdr" }),
+    /^Error: SSH relay to "workstation" failed: write EPIPE\. The message may or may not have arrived; check before sending it again\.$/,
+  );
 });
 
 test("structured remote failure preserves the reported error", async () => {
