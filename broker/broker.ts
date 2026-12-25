@@ -24,6 +24,10 @@ import { ExtensionStateManager } from "./extension-state.ts";
 import { assertNoLiveBroker } from "./runtime-claim.ts";
 import { resolveHerdrLocations } from "../herdr-location.ts";
 
+// The broker outlives the Pi that started it, which closes the read end of its output pipe.
+// Without a listener, the EPIPE of a later log line would end the broker.
+for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
+
 const INTERCOM_DIR = getIntercomDirPath();
 const LISTEN_TARGET = getBrokerListenTarget();
 const PID_PATH = join(INTERCOM_DIR, "broker.pid");
