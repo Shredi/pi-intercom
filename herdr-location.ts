@@ -66,6 +66,8 @@ async function resolveAppLocations(sessions: SessionInfo[], options: LocationOpt
 
   const refreshedAt = (options.now ?? Date.now)();
   const byTerminal = new Map<string, HerdrLocation>();
+  // Helper sessions have no pane of their own; they are listed under their parent's terminal.
+  const bySubAgent = new Map<string, HerdrLocation>();
   for (const space of spaces) {
     const spaceId = stringField(space, "id");
     for (const tab of recordsField(space, "tabs") ?? []) {
@@ -74,18 +76,23 @@ async function resolveAppLocations(sessions: SessionInfo[], options: LocationOpt
         const terminalId = stringField(terminal, "terminal");
         const paneId = stringField(terminal, "pane");
         if (!spaceId || !tabId || !terminalId || !paneId) continue;
-        byTerminal.set(terminalId, {
+        const location: HerdrLocation = {
           status: "current",
           // Unnamed spaces and tabs have no name in ls; their id is the only label there is.
           workspace: { id: spaceId, label: stringField(space, "name") ?? spaceId },
           tab: { id: tabId, label: stringField(tab, "name") ?? tabId },
           paneId,
           refreshedAt,
-        });
+        };
+        byTerminal.set(terminalId, location);
+        for (const helper of Array.isArray(terminal.sub_agents) ? terminal.sub_agents : []) {
+          if (typeof helper === "string" && helper && !bySubAgent.has(helper)) bySubAgent.set(helper, location);
+        }
       }
     }
   }
   return locate((terminalId) => byTerminal.get(terminalId)
+    ?? bySubAgent.get(terminalId)
     ?? unavailable(terminalId, "pane_missing", "The hosted Pi terminal is not shown in the Herdr window."));
 }
 

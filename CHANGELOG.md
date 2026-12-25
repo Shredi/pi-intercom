@@ -10,6 +10,7 @@ All notable changes to the `pi-intercom` extension will be documented in this fi
 
 ### Fixed
 - The broker no longer exits when it logs a socket error after the Pi session that started it has closed.
+- In the Herdr desktop app, `list` shows a helper session at its parent's space, tab and pane instead of `pane_missing`.
 
 ## [0.19.0] - 2026-11-23
 

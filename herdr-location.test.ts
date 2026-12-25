@@ -233,3 +233,58 @@ test("marks Herdr app terminals unavailable when the window cannot be read", asy
 
   assert.deepEqual(resolved!.herdrLocation, { status: "unavailable", paneId: "t3", reason: "command_failed", detail: "no window" });
 });
+
+function appTerminals(...terminals: unknown[]): unknown {
+  return { spaces: [{ id: "sp1", name: "api", tabs: [{ id: "tb1", name: "1", terminals }] }] };
+}
+
+async function resolveAppTerminal(terminalId: string, ...terminals: unknown[]) {
+  const app = client([{ ok: true, data: appTerminals(...terminals) }]);
+  const [resolved] = await resolveHerdrLocations([appSession("s", terminalId)], { appClient: app, now: () => 7 });
+  return resolved!.herdrLocation;
+}
+
+const inPane = (paneId: string) => ({
+  status: "current",
+  workspace: { id: "sp1", label: "api" },
+  tab: { id: "tb1", label: "1" },
+  paneId,
+  refreshedAt: 7,
+});
+
+test("locates a helper session in the pane of the terminal that lists it", async () => {
+  assert.deepEqual(await resolveAppTerminal("t1h1", { terminal: "t1", pane: "p-a", sub_agents: ["t1h1"] }), inPane("p-a"));
+});
+
+test("prefers a terminal's own pane over a helper entry before or after it", async () => {
+  const own = { terminal: "t2", pane: "p-own" };
+  const parent = { terminal: "t1", pane: "p-a", sub_agents: ["t2"] };
+  assert.deepEqual(await resolveAppTerminal("t2", parent, own), inPane("p-own"));
+  assert.deepEqual(await resolveAppTerminal("t2", own, parent), inPane("p-own"));
+});
+
+test("keeps the first terminal that lists a helper", async () => {
+  assert.deepEqual(await resolveAppTerminal("h1",
+    { terminal: "t1", pane: "p-a", sub_agents: ["h1"] },
+    { terminal: "t2", pane: "p-b", sub_agents: ["h1"] },
+  ), inPane("p-a"));
+});
+
+test("ignores malformed helper lists without affecting other terminals", async () => {
+  const terminals = [
+    { terminal: "t1", pane: "p-a", sub_agents: "h1" },
+    { terminal: "t2", pane: "p-b", sub_agents: [7, null, "", { terminal: "h1" }, "h2"] },
+  ];
+  assert.deepEqual(await resolveAppTerminal("t1", ...terminals), inPane("p-a"));
+  assert.deepEqual(await resolveAppTerminal("h2", ...terminals), inPane("p-b"));
+  assert.equal((await resolveAppTerminal("h1", ...terminals))?.status, "unavailable");
+});
+
+test("reports pane_missing for a terminal that is neither shown nor listed as a helper", async () => {
+  assert.deepEqual(await resolveAppTerminal("t9", { terminal: "t1", pane: "p-a", sub_agents: ["h1"] }), {
+    status: "unavailable",
+    paneId: "t9",
+    reason: "pane_missing",
+    detail: "The hosted Pi terminal is not shown in the Herdr window.",
+  });
+});
