@@ -6294,6 +6294,43 @@ test("confirmSend decline blocks explicit cross-machine transport after fail-clo
   });
 });
 
+test("a failed cross-machine send says so and names a config edit that could not be reloaded", { concurrency: false }, async () => {
+  const { default: piIntercomExtension } = await import("./index.ts");
+  const { cleanup } = await setupClients();
+  const temp = mkdtempSync(path.join(repoDir, ".cross-machine-reload-"));
+  const herdr = path.join(temp, "herdr");
+  writeFileSync(herdr, "#!/bin/sh\necho no-server >&2\nexit 1\n");
+  chmodSync(herdr, 0o755);
+  const harness = createExtensionHarness("cross-machine-reload-worker");
+
+  try {
+    await withIntercomConfig({}, () => withEnv("HERDR_BIN_PATH", herdr, async () => {
+      piIntercomExtension(harness.pi as never);
+      await harness.emitLifecycle("session_start");
+      const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;
+      const send = async () => (await intercomTool.execute("remote-reload", {
+        action: "send",
+        to: "reviewer@workstation",
+        message: "hello",
+      }, new AbortController().signal, undefined, harness.ctx)).content[0]?.text ?? "";
+
+      const failed = /^Explicit cross-machine send to "reviewer@workstation" failed: .*no-server\. No message was sent\./;
+      const plain = await send();
+      assert.match(plain, failed);
+      assert.doesNotMatch(plain, /config not reloaded/);
+
+      writeFileSync(getConfigPath(), "{ not json");
+      const noted = await send();
+      assert.match(noted, failed);
+      assert.match(noted, / \(config not reloaded, using the previous settings: Failed to load intercom config/);
+    }));
+  } finally {
+    await harness.emitLifecycle("session_shutdown");
+    await cleanup();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test("contact_supervisor progress_update stays unthreaded despite a pending ask; a later inferred send resolves it", { concurrency: false }, async () => {
   const { orchestrator, cleanup } = await setupClients();
 
